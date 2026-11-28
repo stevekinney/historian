@@ -17,7 +17,8 @@ const claudeConfiguration = join(fixture, 'claude')
 const codexConfiguration = join(fixture, 'codex')
 const data = join(fixture, 'archive')
 const marketRoot = join(fixture, 'marketplaces')
-const installer = join(releaseDirectory, 'install-historian')
+const installer = resolve(process.env.HISTORIAN_TEST_INSTALLER ?? join(releaseDirectory, 'install-historian'))
+const upgradeBaseline = process.env.HISTORIAN_UPGRADE_BASELINE
 const platform = { platform: process.platform, architecture: process.arch }
 const target = nodeArchive ? 'node' : platform.platform + '-' + platform.architecture
 const installerArguments = ['/bin/sh', installer, ...(nodeArchive ? [] : ['--native'])]
@@ -92,16 +93,39 @@ try {
   })
   assert.equal(new Set(entries.map(entry => entry.host + '/' + entry.platform)).size, expectedArchives)
   const installations = new Map<string, string>()
+  let observationsBeforeInstall = 0
+  let baselineSessions: Awaited<ReturnType<typeof verifyInstalledNodeHosts>> | undefined
+  const codexUserConfig = join(codexConfiguration, 'config.toml')
+  const codexProjectConfig = join(project, '.codex', 'config.toml')
+  const projectActivation = '[plugins."historian@lostgradient"]\nenabled = true\n'
   if (nodeArchive) {
     const oldRuntime = join(fixture, 'old-node')
     mkdirSync(oldRuntime)
     writeFileSync(join(oldRuntime, 'node'), '#!/bin/sh\nprintf "%s\\n" false\n', { mode: 0o755 })
-    const outdated = Bun.spawnSync([...installerArguments, 'claude', entries[0].version], {
+    const outdated = Bun.spawnSync([...installerArguments, 'claude', entries[0].version, releaseDirectory], {
       cwd: project, env: { ...environment, PATH: oldRuntime + delimiter + environment.PATH },
     })
     assert.equal(outdated.exitCode, 1)
     assert.match(outdated.stderr.toString(), /Node\.js 24.*--native/)
     assert(!existsSync(marketRoot), 'The runtime check must precede marketplace registration.')
+  }
+  if (upgradeBaseline) {
+    assert(nodeArchive, 'The published upgrade baseline uses the Node packages.')
+    const baseline = resolve(upgradeBaseline)
+    for (const host of ['claude', 'codex']) {
+      run(['/bin/sh', join(baseline, 'install-historian'), host, '0.1.1', baseline])
+    }
+    const codexInstall = join(codexConfiguration, 'plugins/cache/lostgradient/historian/0.1.1')
+    baselineSessions = await verifyInstalledNodeHosts({ claude, codex, codexInstall, project, environment })
+    observationsBeforeInstall = JSON.parse(run([join(codexInstall, 'dist/historian'), 'manage', 'status'])).observations
+    assert(observationsBeforeInstall > 0)
+    rmSync(join(project, codexImagePath))
+    const configuration = readFileSync(codexUserConfig, 'utf8')
+    assert(configuration.includes(projectActivation.trimEnd()))
+    writeFileSync(codexUserConfig, configuration.replace(projectActivation.trimEnd(), projectActivation.trimEnd().replace('true', 'false')) +
+      '\n[projects.' + JSON.stringify(project) + ']\ntrust_level = "trusted"\n')
+    mkdirSync(join(project, '.codex'))
+    writeFileSync(codexProjectConfig, projectActivation)
   }
   for (const host of ['claude', 'codex'] as const) {
     const matching = entries.filter(entry => entry.host === host && entry.platform === target)
@@ -119,7 +143,7 @@ try {
 
     const cli = host === 'claude' ? claude : codex
     console.log(run([cli, '--version']).trim())
-    run([...installerArguments, host, version])
+    run([...installerArguments, host, version, releaseDirectory])
     assert.equal(readFileSync(join(marketplace, '.historian-checksum'), 'utf8').trim(), expected)
 
     let installPath
@@ -127,9 +151,21 @@ try {
       const listed = z.array(z.looseObject({ id: z.string() }))
         .parse(JSON.parse(run([claude, 'plugin', 'list', '--json'])))
       const installed = listed.find(item => item.id === 'historian@lostgradient')
+      assert.equal(installed?.version, version)
+      assert.equal(installed?.scope, 'project')
       installPath = z.object({ installPath: z.string() }).parse(installed).installPath
     } else {
       installPath = join(codexConfiguration, 'plugins/cache/lostgradient/historian', version)
+      if (upgradeBaseline) {
+        const userInventory = Bun.spawnSync([codex, 'plugin', 'list', '--json', '--marketplace', 'lostgradient'], { cwd: fixture, env: environment })
+        assert.equal(userInventory.exitCode, 0, userInventory.stderr.toString())
+        const [{ enabled }] = JSON.parse(userInventory.stdout.toString()).installed
+        assert.equal(enabled, false, 'An upgrade must preserve disabled user activation.')
+        assert.equal(readFileSync(codexProjectConfig, 'utf8'), projectActivation)
+        const [{ enabled: projectEnabled, version: installedVersion }] = JSON.parse(run([codex, 'plugin', 'list', '--json', '--marketplace', 'lostgradient'])).installed
+        assert.equal(projectEnabled, true)
+        assert.equal(installedVersion, version)
+      }
     }
     assert(installPath, host + ' plugin install path missing')
     assert(realpathSync(installPath).startsWith(fixture + '/'), host + ' must install inside the clean configuration')
@@ -156,7 +192,7 @@ try {
     }
     assert.deepEqual(JSON.parse(run([launcher, 'runtime'])), platform)
     const status = JSON.parse(run([launcher, 'local', 'status']))
-    assert.equal(status.observations, 0)
+    assert.equal(status.observations, observationsBeforeInstall)
     if (host === 'claude') {
       const config = z.object({ historian: z.object({ command: z.string(), args: z.array(z.string()) }) })
         .parse(await Bun.file(join(installPath, '.mcp.json')).json()).historian
@@ -188,8 +224,8 @@ try {
     assert(claudeInstall && codexInstall)
     assert(readFileSync(join(claudeInstall, 'dist/historian.mjs')).equals(readFileSync(join(codexInstall, 'dist/historian.mjs'))))
     await verifyRejectedCodexWrites(codexInstall, project, environment)
-    const empty = JSON.parse(run([join(codexInstall, 'dist/historian'), 'manage', 'status']))
-    assert.equal(empty.observations, 0, 'Rejected MCP calls must leave the archive untouched.')
+    const status = JSON.parse(run([join(codexInstall, 'dist/historian'), 'manage', 'status']))
+    assert.equal(status.observations, observationsBeforeInstall, 'Rejected MCP calls must leave the archive untouched.')
     const sessions = await verifyInstalledNodeHosts({ claude, codex, codexInstall, project, environment })
     assert.notEqual(sessions.claude, sessions.codex.session, 'The hosts must use separate sessions.')
     rmSync(join(project, codexImagePath))
@@ -210,6 +246,11 @@ try {
     const archives = join(data, 'projects')
     assert.deepEqual(readdirSync(archives), [claudeNote.receipt.archiveId])
     assert.equal(claudeNote.receipt.archiveId, codexStart.receipt.archiveId)
+    if (baselineSessions) {
+      assert(history.some(row => row.receipt.sessionId === baselineSessions.claude && row.receipt.archiveId === claudeNote.receipt.archiveId))
+      assert(history.some(row => row.receipt.sessionId === 'codex:' + baselineSessions.codex.session && row.receipt.archiveId === claudeNote.receipt.archiveId))
+      console.log('Both installed hosts upgraded from 0.1.1 and retained their previous records in the shared archive.')
+    }
     const codexWrites = history.filter(({ receipt }) =>
       receipt.sessionId === codexStart.receipt.sessionId && receipt.operation)
     assert.equal(codexWrites.length, 2)

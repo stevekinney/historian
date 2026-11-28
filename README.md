@@ -23,6 +23,8 @@ sh /path/to/release/install-historian codex 0.1.2
 
 The installer checks the selected ZIP's SHA-256 before extracting it and registering the local marketplace. Installed marketplace files live under `~/.local/share/historian/marketplaces/` by default. Set `HISTORIAN_INSTALL_DIRECTORY` to choose another location. Review and trust the installed Codex hooks before starting a new session.
 
+For an existing portable `0.1.1` install, use `install-historian-upgrade` from the same release in place of `install-historian`. Pass the same host and version arguments. Restart both hosts after upgrading. Codex may ask you to review and trust its hooks again.
+
 Run `bun run verify:clean-install` to rehearse both Node installs with Bun off the hosts' `PATH` and loopback model fixtures. The verifier checks that a Claude MCP note, a Codex MCP note and screenshot, and a Codex hook event share one SQLite archive under distinct host sessions. It also checks that the Codex tools reject missing or conflicting host metadata and that the installed timeline can read a decision and its linked Claude evidence. Set `HISTORIAN_TEST_NODE` to an absolute Node executable path to test a specific release. The release rehearsal builds the ZIPs once and verifies those same files on macOS and Linux, arm64 and x64, using Node 24.22.1.
 
 ### Install from the Lost Gradient marketplace

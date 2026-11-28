@@ -73,8 +73,8 @@ destination_parent=${HISTORIAN_INSTALL_DIRECTORY:-"${XDG_DATA_HOME:-$HOME/.local
 mkdir -p -- "$destination_parent"
 destination_parent=$(CDPATH='' cd -- "$destination_parent" && pwd -P)
 marketplace=$destination_parent/$version
-lock=$marketplace.lock
-mkdir -- "$lock" || fail "Another install is using $marketplace."
+lock=$(dirname -- "$destination_parent")/.install.lock
+mkdir -- "$lock" || fail "Another install is using the Historian $host marketplace."
 prepared=
 trap 'rm -rf -- "$staging"; if [ -n "$prepared" ]; then rm -rf -- "$prepared"; fi; rmdir -- "$lock"' EXIT
 if [ -e "$marketplace" ] || [ -L "$marketplace" ]; then
@@ -90,7 +90,130 @@ else
   prepared=
 fi
 
-"$host" plugin marketplace add "$marketplace" && case "$host" in
-  claude) claude plugin install historian@lostgradient --scope project ;;
-  codex) codex plugin add historian@lostgradient ;;
-esac
+if [ "$node_archive" = false ]; then
+  "$host" plugin marketplace add "$marketplace" && case "$host" in
+    claude) claude plugin install historian@lostgradient --scope project ;;
+    codex) codex plugin add historian@lostgradient ;;
+  esac
+  exit $?
+fi
+
+node --input-type=module - "$host" "$marketplace" "$version" <<'JS'
+import { spawn, spawnSync } from 'node:child_process'
+import { readFileSync, realpathSync } from 'node:fs'
+import { basename, dirname, join, sep } from 'node:path'
+import { createInterface } from 'node:readline'
+
+const [host, marketplace, version] = process.argv.slice(2)
+const catalog = 'lostgradient'
+const plugin = 'historian@lostgradient'
+const enabledKey = 'plugins."historian@lostgradient".enabled'
+
+function command(arguments_, json = false) {
+  const result = spawnSync(host, arguments_, { encoding: 'utf8', stdio: json ? ['ignore', 'pipe', 'inherit'] : 'inherit' })
+  if (result.error) throw result.error
+  if (result.status !== 0) throw new Error(host + ' ' + arguments_.join(' ') + ' failed')
+  if (json) return JSON.parse(result.stdout)
+}
+
+// The Codex CLI enables a plugin at user scope every time it installs a version.
+async function codexActivation(action) {
+  const server = spawn('codex', ['app-server', '--stdio'], { stdio: ['pipe', 'pipe', 'inherit'] })
+  const lines = createInterface({ input: server.stdout })
+  const replies = lines[Symbol.asyncIterator]()
+  let id = 0
+  async function request(method, params) {
+    const current = ++id
+    server.stdin.write(JSON.stringify({ id: current, method, params }) + '\n')
+    while (true) {
+      const line = await replies.next()
+      if (line.done) throw new Error('Codex app-server closed before responding to ' + method)
+      const reply = JSON.parse(line.value)
+      if (reply.id !== current) continue
+      if (reply.error) throw new Error(reply.error.message)
+      return reply.result
+    }
+  }
+  const deadline = setTimeout(() => server.kill(), 15000)
+  try {
+    await request('initialize', { clientInfo: { name: 'historian-installer', version } })
+    server.stdin.write('{"method":"initialized"}\n')
+    const read = () => request('config/read', { includeLayers: true })
+    const value = result => result.layers.find(layer => layer.name.type === 'user' && !layer.name.profile)
+      ?.config.plugins?.[plugin]?.enabled ?? null
+    const enabled = value(await read())
+    try {
+      action()
+    } finally {
+      // Re-read the layer after the install so the write can check its current version.
+      const current = await read()
+      if (value(current) !== enabled) {
+        const user = current.layers.find(layer => layer.name.type === 'user' && !layer.name.profile)
+        await request('config/batchWrite', {
+          edits: [{ keyPath: enabledKey, value: enabled, mergeStrategy: 'replace' }],
+          expectedVersion: user.version,
+          reloadUserConfig: true,
+        })
+      }
+    }
+  } finally {
+    clearTimeout(deadline)
+    lines.close()
+    server.kill()
+  }
+}
+
+try {
+  const claude = host === 'claude'
+  const markets = command(['plugin', 'marketplace', 'list', '--json'], true)
+  const registered = (claude ? markets : markets.marketplaces).find(entry => entry.name === catalog)
+  const local = claude ? registered?.source === 'directory' : registered?.marketplaceSource?.sourceType === 'local'
+  const previous = local ? realpathSync(claude ? registered.path : registered.marketplaceSource.source) : undefined
+  if (registered && previous !== marketplace) {
+    const installerRoot = dirname(dirname(marketplace))
+    const owned = previous && dirname(dirname(previous)) === installerRoot &&
+      /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9_.-]+)?$/.test(basename(previous)) &&
+      /^[a-f0-9]{64}$/.test(readFileSync(join(previous, '.historian-checksum'), 'utf8').trim())
+    if (!owned) throw new Error('Lost Gradient is already registered from another source. Update Historian through that marketplace.')
+  }
+
+  const add = () => command(['plugin', 'marketplace', 'add', marketplace])
+  if (claude) {
+    const project = realpathSync('.')
+    const installed = command(['plugin', 'list', '--json'], true).some(entry =>
+      entry.id === plugin && entry.scope === 'project' && typeof entry.projectPath === 'string' &&
+      (project === entry.projectPath || project.startsWith(entry.projectPath + sep)))
+    if (previous !== marketplace) add()
+    try {
+      command(['plugin', installed ? 'update' : 'install', plugin, '--scope', 'project'])
+    } catch (error) {
+      if (previous && previous !== marketplace) command(['plugin', 'marketplace', 'add', previous])
+      throw error
+    }
+  } else {
+    const install = () => {
+      const replacing = previous && previous !== marketplace
+      if (replacing) command(['plugin', 'marketplace', 'remove', catalog])
+      let added = false
+      try {
+        if (previous !== marketplace) {
+          add()
+          added = true
+        }
+        command(['plugin', 'add', plugin])
+      } catch (error) {
+        if (replacing) {
+          if (added) command(['plugin', 'marketplace', 'remove', catalog])
+          command(['plugin', 'marketplace', 'add', previous])
+        }
+        throw error
+      }
+    }
+    if (previous) await codexActivation(install)
+    else install()
+  }
+} catch (error) {
+  console.error(error.message)
+  process.exitCode = 1
+}
+JS
