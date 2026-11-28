@@ -14,16 +14,16 @@ Archive files live under `~/.local/share/historian/projects/<archive-id>/`. Set 
 
 Run `bun install --frozen-lockfile` and `bun run build:release` to build two portable marketplace ZIPs under `release/node/`. Each host gets a ZIP with the same JavaScript bundle, a launcher, and dependency license notices. The default install uses Node.js 24 or later on `PATH`.
 
-Download `install-historian`, `SHA256SUMS`, and the ZIP for your host from the [GitHub release](https://github.com/stevekinney/historian/releases/tag/v0.1.2) into one directory. Run the installer from the project where you want Historian.
+Starting with Historian `0.1.3`, use the same `install-historian` script for a fresh portable install or an upgrade. Download it with `SHA256SUMS` and the ZIP for your host from the corresponding [GitHub release](https://github.com/stevekinney/historian/releases) into one directory, then run it from your project.
 
 ```sh
-sh /path/to/release/install-historian claude 0.1.2
-sh /path/to/release/install-historian codex 0.1.2
+sh /path/to/release/install-historian claude 0.1.3
+sh /path/to/release/install-historian codex 0.1.3
 ```
 
 The installer checks the selected ZIP's SHA-256 before extracting it and registering the local marketplace. Installed marketplace files live under `~/.local/share/historian/marketplaces/` by default. Set `HISTORIAN_INSTALL_DIRECTORY` to choose another location. Review and trust the installed Codex hooks before starting a new session.
 
-For an existing portable `0.1.1` install, use `install-historian-upgrade` from the same release in place of `install-historian`. Pass the same host and version arguments. Restart both hosts after upgrading. Codex may ask you to review and trust its hooks again.
+The script upgrades existing portable installs from `0.1.1` or `0.1.2` using the same commands. Restart both hosts after upgrading. Codex may ask you to review and trust its hooks again.
 
 Run `bun run verify:clean-install` to rehearse both Node installs with Bun off the hosts' `PATH` and loopback model fixtures. The verifier checks that a Claude MCP note, a Codex MCP note and screenshot, and a Codex hook event share one SQLite archive under distinct host sessions. It also checks that the Codex tools reject missing or conflicting host metadata and that the installed timeline can read a decision and its linked Claude evidence. Set `HISTORIAN_TEST_NODE` to an absolute Node executable path to test a specific release. The release rehearsal builds the ZIPs once and verifies those same files on macOS and Linux, arm64 and x64, using Node 24.22.1.
 
@@ -45,8 +45,8 @@ For local rehearsal, pass the absolute path to the staged `release/marketplace/`
 Run `bun run build:native-release` on macOS to build platform-specific ZIPs for macOS arm64 and x64 and glibc Linux arm64 and x64. The ZIPs and their checksum list live directly under `release/`. The macOS executables are ad-hoc signed for local rehearsal. Pass `--native` to select the executable for your operating system and CPU.
 
 ```sh
-sh /path/to/release/install-historian --native claude 0.1.2
-sh /path/to/release/install-historian --native codex 0.1.2
+sh /path/to/release/install-historian --native claude 0.1.3
+sh /path/to/release/install-historian --native codex 0.1.3
 ```
 
 Run `bun run verify:clean-native-install` locally to verify checksum rejection, binary architecture, and the installed hook or MCP entry point. The credentialed `verify:release` includes this check and the live Claude gates.

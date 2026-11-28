@@ -19,6 +19,7 @@ const data = join(fixture, 'archive')
 const marketRoot = join(fixture, 'marketplaces')
 const installer = resolve(process.env.HISTORIAN_TEST_INSTALLER ?? join(releaseDirectory, 'install-historian'))
 const upgradeBaseline = process.env.HISTORIAN_UPGRADE_BASELINE
+const upgradeBaselineVersion = process.env.HISTORIAN_UPGRADE_BASELINE_VERSION
 const platform = { platform: process.platform, architecture: process.arch }
 const target = nodeArchive ? 'node' : platform.platform + '-' + platform.architecture
 const installerArguments = ['/bin/sh', installer, ...(nodeArchive ? [] : ['--native'])]
@@ -109,13 +110,15 @@ try {
     assert.match(outdated.stderr.toString(), /Node\.js 24.*--native/)
     assert(!existsSync(marketRoot), 'The runtime check must precede marketplace registration.')
   }
-  if (upgradeBaseline) {
+  assert.equal(Boolean(upgradeBaseline), Boolean(upgradeBaselineVersion), 'Set both the baseline directory and version.')
+  if (upgradeBaseline && upgradeBaselineVersion) {
     assert(nodeArchive, 'The published upgrade baseline uses the Node packages.')
+    assert(entries.every(entry => entry.version !== upgradeBaselineVersion), 'An upgrade must change the installed version.')
     const baseline = resolve(upgradeBaseline)
     for (const host of ['claude', 'codex']) {
-      run(['/bin/sh', join(baseline, 'install-historian'), host, '0.1.1', baseline])
+      run(['/bin/sh', join(baseline, 'install-historian'), host, upgradeBaselineVersion, baseline])
     }
-    const codexInstall = join(codexConfiguration, 'plugins/cache/lostgradient/historian/0.1.1')
+    const codexInstall = join(codexConfiguration, 'plugins/cache/lostgradient/historian', upgradeBaselineVersion)
     baselineSessions = await verifyInstalledNodeHosts({ claude, codex, codexInstall, project, environment })
     observationsBeforeInstall = JSON.parse(run([join(codexInstall, 'dist/historian'), 'manage', 'status'])).observations
     assert(observationsBeforeInstall > 0)
@@ -249,7 +252,7 @@ try {
     if (baselineSessions) {
       assert(history.some(row => row.receipt.sessionId === baselineSessions.claude && row.receipt.archiveId === claudeNote.receipt.archiveId))
       assert(history.some(row => row.receipt.sessionId === 'codex:' + baselineSessions.codex.session && row.receipt.archiveId === claudeNote.receipt.archiveId))
-      console.log('Both installed hosts upgraded from 0.1.1 and retained their previous records in the shared archive.')
+      console.log(`Both installed hosts upgraded from ${upgradeBaselineVersion} and retained their previous records in the shared archive.`)
     }
     const codexWrites = history.filter(({ receipt }) =>
       receipt.sessionId === codexStart.receipt.sessionId && receipt.operation)

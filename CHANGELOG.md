@@ -1,5 +1,9 @@
 # Historian release notes
 
+## 0.1.3 (unreleased)
+
+- The portable `install-historian` script installs or upgrades either host. Upgrades preserve project activation and the existing shared archive.
+
 ## 0.1.2
 
 - The Codex desktop plugin bundles a local timeline. Open a project decision, follow its linked evidence from either host, and return to the same decision in the timeline.

@@ -76,12 +76,15 @@ jobs:
       - run: bun run verify:clean-install --node release/node
         env:
           EXPECTED_HISTORIAN_PLATFORM: ${{ matrix.target }}
-      - name: Verify upgrade from published 0.1.1
+      - name: Verify upgrades from published releases
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_HISTORIAN_PLATFORM: ${{ matrix.target }}
         run: |
-          export HISTORIAN_UPGRADE_BASELINE="$RUNNER_TEMP/historian-0.1.1"
-          gh release download v0.1.1 --repo stevekinney/historian --dir "$HISTORIAN_UPGRADE_BASELINE" \
-            --pattern 'historian-*-node.zip' --pattern SHA256SUMS --pattern install-historian
-          bun run verify:clean-install --node release/node
+          for baseline_version in 0.1.1 0.1.2; do
+            export HISTORIAN_UPGRADE_BASELINE="$RUNNER_TEMP/historian-$baseline_version"
+            export HISTORIAN_UPGRADE_BASELINE_VERSION="$baseline_version"
+            gh release download "v$baseline_version" --repo stevekinney/historian --dir "$HISTORIAN_UPGRADE_BASELINE" \
+              --pattern 'historian-*-node.zip' --pattern SHA256SUMS --pattern install-historian
+            bun run verify:clean-install --node release/node
+          done
