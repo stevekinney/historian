@@ -397,11 +397,15 @@ try {
   assert(artifact.path.startsWith(join(projectA, 'historian-exports') + '/'))
   assert(existsSync(join(artifact.path, 'index.html')))
   assert(existsSync(join(artifact.path, 'media', (cleared.receipt.image?.sha256 ?? '') + '.png')))
+  const withoutBun = { ...environment, PATH: '/usr/bin:/bin' }
+  const runtimeCheck = Bun.spawnSync(['/bin/sh', '-c', '! command -v bun && ! command -v bunx'], { env: withoutBun })
+  assert.equal(runtimeCheck.exitCode, 0, 'Bun must be absent from the native host PATH')
+  const beforeNativeNote = readReceipts().length
   await withSession(projectA, [], async send => {
-    const turn = await send('Reply with the single word ready.')
-    assert(!turn.find(event => event.subtype === 'init')?.tools?.some(tool => tool.startsWith(toolPrefix)))
-  }, { ...environment, PATH: '/usr/bin:/bin' })
-  console.log('Installed artifact exported an archived screenshot and tools were unavailable without Bun')
+    verifyWrite(await send(notePrompt('Native Historian recorded this note without Bun on PATH.')), projectA, 'record_note')
+  }, withoutBun)
+  assert.equal(readReceipts().length, beforeNativeNote + 1)
+  console.log('Installed artifact exported the archived screenshot and the native plugin recorded without Bun on PATH')
 
   const reinstalled = history.parse(JSON.parse(run([companion, 'manage', 'history'], linked)))
   assert(reinstalled.some(row => row.receipt.id === branch.receipt.id))
