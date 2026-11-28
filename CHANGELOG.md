@@ -1,5 +1,9 @@
 # Historian release notes
 
+## 0.1.5
+
+- Preserve the original project archive when Git is initialized in a directory Historian already records. Linked worktrees share the same history, and independent clones keep separate archives.
+
 ## 0.1.4
 
 - Capture selected Git, build, and verification calls after a simple project-local `cd`, including package scripts named `check`, `check:…`, and `test:…`. When a shell result cannot establish the individual command's outcome, the timeline reports it as unknown. Historian stores the command category and outcome without collecting the command text.

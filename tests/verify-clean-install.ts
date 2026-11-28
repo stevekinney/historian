@@ -75,7 +75,7 @@ try {
     symlinkSync(realpathSync(resolved.stdout.toString().trim()), join(cliDirectory, 'node'))
   }
   run(['/bin/sh', '-c', '! command -v bun >/dev/null 2>&1 && ! command -v bunx >/dev/null 2>&1'])
-  run(['git', 'init', '-q'])
+  if (!nodeArchive || upgradeBaseline) run(['git', 'init', '-q'])
   writeFileSync(join(project, '.env'), 'HISTORIAN_CAPTURE_MODE=manual\n')
   const claude = findTool('claude')
   const codex = findTool('codex')
@@ -226,6 +226,18 @@ try {
     const codexInstall = installations.get('codex')
     assert(claudeInstall && codexInstall)
     assert(readFileSync(join(claudeInstall, 'dist/historian.mjs')).equals(readFileSync(join(codexInstall, 'dist/historian.mjs'))))
+    const openingRequest = { text: 'Opening evidence before Git.', retryKey: 'opening-evidence' }
+    const openingReceipt = z.object({ id: z.uuid(), archiveId: z.string(), commit: z.null() })
+    let opening: z.infer<typeof openingReceipt> | undefined
+    if (!baselineSessions) {
+      opening = openingReceipt.parse(JSON.parse(run([join(claudeInstall, 'dist/historian'), 'local', 'note'], openingRequest)))
+      run(['git', 'init', '-q'])
+      run(['git', '-c', 'user.name=Historian', '-c', 'user.email=historian@example.invalid',
+        'commit', '--allow-empty', '-m', 'Initialize install fixture'])
+      const retry = JSON.parse(run([join(codexInstall, 'dist/historian'), 'local', 'note'], openingRequest))
+      assert.deepEqual(openingReceipt.parse(retry), opening)
+      observationsBeforeInstall++
+    }
     await verifyRejectedCodexWrites(codexInstall, project, environment)
     const status = JSON.parse(run([join(codexInstall, 'dist/historian'), 'manage', 'status']))
     assert.equal(status.observations, observationsBeforeInstall, 'Rejected MCP calls must leave the archive untouched.')
@@ -249,6 +261,11 @@ try {
     const archives = join(data, 'projects')
     assert.deepEqual(readdirSync(archives), [claudeNote.receipt.archiveId])
     assert.equal(claudeNote.receipt.archiveId, codexStart.receipt.archiveId)
+    if (opening) {
+      assert.equal(claudeNote.receipt.archiveId, opening.archiveId)
+      assert.equal(history.filter(row => row.receipt.id === opening.id && row.note === openingRequest.text).length, 1)
+      console.log('Both installed hosts wrote to the pre-Git archive after git init. The opening receipt survived the retry exactly once.')
+    }
     if (baselineSessions) {
       assert(history.some(row => row.receipt.sessionId === baselineSessions.claude && row.receipt.archiveId === claudeNote.receipt.archiveId))
       assert(history.some(row => row.receipt.sessionId === 'codex:' + baselineSessions.codex.session && row.receipt.archiveId === claudeNote.receipt.archiveId))

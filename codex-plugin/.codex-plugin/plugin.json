@@ -1,6 +1,6 @@
 {
   "name": "historian",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Records redacted Codex project activity in the local Historian archive.",
   "author": { "name": "Lost Gradient" },
   "license": "MIT",
