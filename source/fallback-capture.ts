@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { evidencePath, excerpt, isHistorianRequest } from '../plugin/hooks/capture-policy.ts'
+import { evidencePath, excerpt, isHistorianRequest, shellEvidence, shellEvidenceOutcome } from '../plugin/hooks/capture-policy.ts'
 import { incomingEvidence } from './capture-record.ts'
 import { codexExecutionExit } from './codex-execution.ts'
 
@@ -60,11 +60,9 @@ export function fallbackEvidence(host: FallbackHost, input: unknown, now = Date.
       const fields = toolInput.safeParse(event.tool_input).data
       let tool: string | undefined
       let path: string | undefined
+      const shell = name === 'Bash' ? shellEvidence(fields?.command ?? '', event.cwd, process.env.HOME) : undefined
       if (name === 'Bash') {
-        const command = fields?.command?.trim() ?? ''
-        if (/^git\s+(?:status|diff|log|show|add|commit|switch|checkout|merge|rebase)\b/.test(command)) tool = 'git'
-        else if (/^(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test|pytest|vitest|cargo\s+test|go\s+test)\b/.test(command)) tool = 'test'
-        else if (/^(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?build|cargo\s+build|tsc|make)\b/.test(command)) tool = 'build'
+        tool = shell?.tool
       } else if (name === 'apply_patch' && host === 'codex') {
         tool = 'Edit'
       } else if (name === 'Edit' || name === 'Write' || name === 'NotebookEdit') {
@@ -80,11 +78,12 @@ export function fallbackEvidence(host: FallbackHost, input: unknown, now = Date.
       const executionExit = host === 'codex' && name === 'Bash' && event.transcript_path && event.turn_id && event.tool_use_id
         ? codexExecutionExit(event.transcript_path, event.session_id, event.turn_id, event.tool_use_id) : undefined
       const exitCode = result?.exit_code ?? executionExit ?? (patchExit === undefined ? undefined : z.int32().safeParse(Number(patchExit)).data)
-      const outcome = event.hook_event_name === 'PostToolUseFailure' || result?.is_error === true ||
+      const shellOutcome = event.hook_event_name === 'PostToolUseFailure' || result?.is_error === true ||
         (exitCode !== undefined && exitCode !== 0) ? 'error' :
         host === 'classic' || exitCode === 0 || result?.is_error === false ? 'success' : 'unknown'
+      const outcome = shellEvidenceOutcome(shell, shellOutcome)
       return incomingEvidence.parse({ ...context, kind: 'tool.call', sourceId: event.tool_use_id ?? randomUUID(),
-        actor: 'tool', tool, path, outcome, exitCode: host === 'codex' && name === 'Bash' ? exitCode : undefined })
+        actor: 'tool', tool, path, outcome, exitCode: host === 'codex' && shell && outcome !== 'unknown' ? exitCode : undefined })
     }
   }
 }

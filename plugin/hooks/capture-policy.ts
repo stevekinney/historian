@@ -58,6 +58,51 @@ export function evidencePath(root: string, value: string) {
   return path
 }
 
+function shellTool(command: string) {
+  if (/^git\s+(?:status|diff|log|show|add|commit|switch|checkout|merge|rebase)\b/.test(command)) return 'git'
+  if (/^(?:(?:bun|npm|pnpm|yarn)\s+(?:(?:run\s+)?test|run\s+check)(?::[\w.-]+)?(?=$|[\s;&|<>])|pytest\b|vitest\b|cargo\s+test\b|go\s+test\b)/.test(command)) return 'test'
+  if (/^(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?build|cargo\s+build|tsc|make)\b/.test(command)) return 'build'
+}
+
+/** Recognizes a command family without collecting the command or its arguments. */
+export function shellEvidence(value: string, projectRoot: string, homeDirectory?: string) {
+  let command = value.trim()
+  const setup = /^cd[ \t]+(?:--[ \t]+)?(?:'([^'\r\n]+)'|"([^"$\x60\\\r\n]+)"|((?:~\/)?[^\s;&|<>()$*?[\]{}~\\'"\x60]+))[ \t]*&&[ \t]*/.exec(command)
+  if (setup) {
+    let directory = (setup[1] ?? setup[2] ?? setup[3] ?? '').replace(/\/+$/, '') || '/'
+    if (setup[3]?.startsWith('~/')) {
+      if (!homeDirectory?.startsWith('/')) return
+      directory = homeDirectory.replace(/\/+$/, '') + directory.slice(1)
+    }
+    if (directory !== '.' && directory !== projectRoot &&
+        (!(directory.startsWith('/') || directory.startsWith('./')) || !evidencePath(projectRoot, directory))) return
+    command = command.slice(setup[0].length)
+  }
+  // Keep quoted separators out of the scan. Deeper shell syntax and multiline
+  // scripts are opaque, since text inside them need not be a command at all.
+  const unquoted = command.replace(/\\[^\r\n]|'[^']*'|"(?:\\.|[^"\\])*"|\d*>&\d+/g, match => ' '.repeat(match.length))
+  const opaque = /[(){}\r\n\x60'"#]|<</.test(unquoted)
+  const compound = opaque || /[;&|]/.test(unquoted)
+  let tool = shellTool(command)
+  if (compound && !opaque) {
+    const tools = [tool]
+    for (const separator of unquoted.matchAll(/&&|\|\||[;&|]/g)) {
+      const rest = command.slice(separator.index + separator[0].length).trimStart()
+      if (/^cd(?:\s|$)/.test(rest)) return
+      tools.push(shellTool(rest))
+    }
+    // Verification is more useful to a review than routine Git activity.
+    tool = tools.find(item => item === 'test' || item === 'build') ?? tools.find(Boolean)
+  }
+  if (!tool) return
+  return { tool, compound, precededByDirectoryChange: Boolean(setup) }
+}
+
+export function shellEvidenceOutcome(evidence: ReturnType<typeof shellEvidence>, outcome: string) {
+  if (outcome === 'denied') return outcome
+  return evidence?.compound || (evidence?.precededByDirectoryChange && outcome === 'error') ? 'unknown' : outcome
+}
+
 export function isHistorianRequest(value: string) {
   return /^\s*(?:\/historian(?:\b|:)|<command-message>historian:)/i.test(value) ||
     /\b(?:mcp__plugin_historian_|historian (?:history|retrospective|process retrospective|decision map|record_note|save_image|search_history|get_history|generate_artifact)|(?:retrospective|decision map) (?:with|using) historian)\b/i.test(value)

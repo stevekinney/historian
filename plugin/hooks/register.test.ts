@@ -131,11 +131,12 @@ test('a full shutdown queue retains the final turn and reports the older events 
 test('observes real hook events, preserves the tool result, and keeps control turns out of capture', async ($, on) => {
   const clock = mock.clock(on)
   const written: string[] = []
-  const project = '/actual-project'
+  const project = '/home/fixture/actual-project'
   let toolCalls = 0
 
   on('session.id', () => ({ value: 'session-1' }))
   on('session.root', () => ({ value: project }))
+  on('env.get', { name: 'HOME' }, () => ({ value: '/home/fixture' }))
   on('session.start', () => ({ cwd: project }))
   on('turn.start', (_api, event) => ({ turnId: event.turnId }))
   on('turn.complete', (_api, event) => ({ text: event.answer }))
@@ -152,7 +153,7 @@ test('observes real hook events, preserves the tool result, and keeps control tu
   await $.session.start({ cwd: project, surface: null, isInteractive: false })
   await $.turn.start({ turnId: 'main-turn', text: 'Try SQLite. API_KEY=secret-fixture' })
   await $.turn.start({ turnId: 'agent-turn', agentId: 'agent-1', text: 'Check the database.' })
-  const result = await $.tool.call({ tool: 'Bash', command: 'bun test --filter ignored-content', agentId: 'agent-1' })
+  const result = await $.tool.call({ tool: 'Bash', command: 'cd ~/actual-project && npm run check:drafts -- ignored-content', agentId: 'agent-1' })
   expect(result.result).toBe('private raw output')
   expect(toolCalls).toBe(1)
   await $.session.append({
@@ -184,7 +185,7 @@ test('observes real hook events, preserves the tool result, and keeps control tu
   expect(rows.map(row => row.kind)).toEqual([
     'session.start', 'turn.start', 'turn.start', 'tool.call', 'session.append', 'turn.complete', 'turn.complete',
   ])
-  expect(rows[3]).toMatchObject({ actor: 'tool', turnId: 'agent-turn', agentId: 'agent-1', outcome: 'error' })
+  expect(rows[3]).toMatchObject({ actor: 'tool', tool: 'test', turnId: 'agent-turn', agentId: 'agent-1', outcome: 'unknown' })
   expect(rows[4]).toMatchObject({ actor: 'agent', turnId: 'agent-turn', agentId: 'agent-1' })
   expect(rows[5]).toMatchObject({ actor: 'agent', turnId: 'agent-turn', outcome: 'completed' })
   expect(rows[6]).toMatchObject({ actor: 'model', turnId: 'main-turn', outcome: 'aborted' })

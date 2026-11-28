@@ -1,6 +1,6 @@
 # Historian privacy
 
-Historian is a Lost Gradient plugin for local project history. This document describes the behavior of version `0.1.3`.
+Historian is a Lost Gradient plugin for local project history. This document describes the behavior of version `0.1.4`.
 
 ## What Historian saves
 

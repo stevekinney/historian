@@ -280,6 +280,23 @@ try {
       text: 'Keep the timeline in the shared archive.', kind: 'decision', evidenceIds: [claudeNote.receipt.id],
     })))
     await verifyInstalledTimeline(codexInstall, project, environment, decision.id, claudeNote.receipt.id)
+    const verificationCall = {
+      cwd: project, session_id: 'installed-verification', hook_event_name: 'PostToolUse',
+      tool_name: 'Bash', tool_use_id: 'verification-call', tool_response: { exit_code: 0 },
+    }
+    const launcher = join(codexInstall, 'dist/historian')
+    run([launcher, 'capture', 'hook', 'codex'], {
+      ...verificationCall, tool_input: { command: 'cd . && npm run check:drafts -- planning/setup' },
+    })
+    run([launcher, 'capture', 'hook', 'codex'], {
+      ...verificationCall, tool_use_id: 'compound-call',
+      tool_input: { command: 'cd . && npm run check && printf "fixture marker"' },
+    })
+    const verification = JSON.parse(run([launcher, 'manage', 'history'])).filter((row: { receipt: { sessionId: string } }) =>
+      row.receipt.sessionId === 'codex:installed-verification')
+    assert.deepEqual(verification.map((row: { receipt: { tool: string; outcome: string; exitCode?: number; text?: string } }) =>
+      [row.receipt.tool, row.receipt.outcome, row.receipt.exitCode, row.receipt.text]),
+      [['test', 'success', 0, undefined], ['test', 'unknown', undefined, undefined]])
     console.log('Codex record_note and save_image matched their host calls. Rejected calls left no observations.')
     console.log(`Shared archive ${claudeNote.receipt.archiveId}, Claude session ${sessions.claude}, Codex session ${codexStart.receipt.sessionId}.`)
   } else {

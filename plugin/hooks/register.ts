@@ -2,7 +2,7 @@ import type { Register } from 'claude-code'
 import { createSynthesisWorker } from './synthesis-worker'
 import { createCapture } from './capture'
 import { registerHistoryPane } from './history-pane'
-import { evidencePath, excerpt, isHistorianRequest } from './capture-policy'
+import { evidencePath, excerpt, isHistorianRequest, shellEvidence, shellEvidenceOutcome } from './capture-policy'
 
 const toolPrefix = 'mcp__plugin_historian_historian__'
 const toolNames = [
@@ -200,12 +200,11 @@ export const register: Register = (on) => {
     if (active?.excluded) return next(event)
     let tool: string
     let path: string | undefined
+    const shell = event.tool === 'Bash' ? shellEvidence(event.command, origin.projectRoot,
+      event.command.includes('~/') ? await $.env.get('HOME').catch(() => undefined) : undefined) : undefined
     if (event.tool === 'Bash') {
-      const command = event.command.trim()
-      if (/^git\s+(?:status|diff|log|show|add|commit|switch|checkout|merge|rebase)\b/.test(command)) tool = 'git'
-      else if (/^(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test|pytest|vitest|cargo\s+test|go\s+test)\b/.test(command)) tool = 'test'
-      else if (/^(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?build|cargo\s+build|tsc|make)\b/.test(command)) tool = 'build'
-      else return next(event)
+      if (!shell) return next(event)
+      tool = shell.tool
     } else if (event.tool === 'Edit' || event.tool === 'Write' || event.tool === 'NotebookEdit') {
       tool = event.tool
       const candidate = event.tool === 'NotebookEdit' ? event.notebook_path : event.file_path
@@ -216,7 +215,7 @@ export const register: Register = (on) => {
       return next(event)
     }
     const record = (outcome: string) => capture.enqueue(origin, {
-      kind: 'tool.call', sourceId: event.tool_use_id, actor: 'tool', tool, path, outcome,
+      kind: 'tool.call', sourceId: event.tool_use_id, actor: 'tool', tool, path, outcome: shellEvidenceOutcome(shell, outcome),
       turnId: active?.id, agentId: event.agentId,
     })
     try {

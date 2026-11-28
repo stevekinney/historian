@@ -100,6 +100,35 @@ test('Codex records only outcomes supported by the tool response', () => {
   }
 })
 
+test('shell capture recognizes project verification without attributing results from other commands', () => {
+  const call = { cwd: '/project with spaces', session_id: 'session', hook_event_name: 'PostToolUse', tool_name: 'Bash' }
+  for (const [command, exit_code, expected] of [
+    ["cd '/project with spaces' && npm run check:drafts -- planning/setup", 0, { tool: 'test', outcome: 'success', exitCode: 0 }],
+    ["cd '/project with spaces' && npm run check && printf 'done'", 0, { tool: 'test', outcome: 'unknown' }],
+    ['cd ./packages && npm run check', 1, { tool: 'test', outcome: 'unknown' }],
+    ["cd '/somewhere else' && npm test", 0, undefined],
+    ['cd - && npm test', 0, undefined],
+    ['cd packages && npm test', 0, undefined],
+    ["echo 'npm run check' && true", 0, undefined],
+    ["npm run test:readiness -- 'quote && separator' > test.log 2>&1", 1, { tool: 'test', outcome: 'error', exitCode: 1 }],
+  ] as const) {
+    const evidence = fallbackEvidence('codex', { ...call, tool_input: { command }, tool_response: { exit_code } })
+    if (!expected) expect(evidence).toBeUndefined()
+    else {
+      expect(evidence).toMatchObject(expected)
+      expect(evidence?.exitCode).toBe('exitCode' in expected ? expected.exitCode : undefined)
+      expect(evidence?.text).toBeUndefined()
+    }
+  }
+  const project = join(process.env.HOME ?? '', 'Developer', 'project')
+  const evidence = fallbackEvidence('codex', { ...call, cwd: project,
+    tool_input: { command: 'cd ~/Developer/project && npm run format >/dev/null && npm run check' },
+    tool_response: { exit_code: 0 },
+  })
+  expect(evidence).toMatchObject({ tool: 'test', outcome: 'unknown' })
+  expect(evidence?.exitCode).toBeUndefined()
+})
+
 test('fallback and Mod capture share a clone archive and respect the selected Claude profile', async () => {
   const fixture = realpathSync(mkdtempSync(join(tmpdir(), 'historian-fallback-')))
   const checkout = join(fixture, 'checkout')
