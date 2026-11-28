@@ -57,7 +57,7 @@ test('first-open WAL initialization survives a competing SQLite reader', async (
         transcript += chunk.value
       }
       expect(await child.exited, await errors).toBe(0)
-      expect(transcript).toBe('contended\nwal 1\n')
+      expect(transcript).toBe('contended\nwal 2\n')
     } finally {
       if (child.exitCode === null) child.kill()
       output.releaseLock()

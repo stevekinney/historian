@@ -240,7 +240,7 @@ for (const mode of ['automatic', 'owner-authorized']) test('simultaneous session
     expect(database.query('SELECT count(*) AS count FROM synthesis_lease').get()).toEqual({ count: 0 })
   }))
 
-test('unavailable and full SQLite writers report gaps and leave no partial observation', () =>
+test('unavailable and full SQLite writers leave no partial observation and retry evidence once', () =>
   withArchive(async ({ project, data, filename, open }) => {
     const blocked = join(project, 'file-instead-of-directory')
     writeFileSync(blocked, '')
@@ -295,6 +295,7 @@ test('unavailable and full SQLite writers report gaps and leave no partial obser
       { exitCode: 1, stdout: 'SQLITE_FULL', stderr: 'historian_capture_write_failed' },
       { exitCode: 0, stdout: '', stderr: '' },
     ])
-    expect(owner.archive.status()).toMatchObject({ observations: 1, pending: 1, lost: 2, lastFailureAt: expect.any(Number) })
-    expect(owner.archive.history()[0]?.receipt).toMatchObject({ sourceId: 'recovered' })
+    expect(owner.archive.status()).toMatchObject({ observations: 2, pending: 2, lost: 1, lastFailureAt: expect.any(Number),
+      captureLosses: [{ sourceId: 'unavailable', reason: 'writer_failed', kind: 'turn.complete', session: 'session' }] })
+    expect(owner.archive.history().map(({ receipt }) => 'sourceId' in receipt && receipt.sourceId)).toEqual(['full', 'recovered'])
   }))

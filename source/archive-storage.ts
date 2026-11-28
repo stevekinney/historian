@@ -5,6 +5,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import type { ProjectIdentity } from './project-identity.ts'
 import { capturedReceiptSchema, captureSettings, defaultCaptureSettings, projectExcerpt, type IncomingEvidence } from './capture-record.ts'
+import type { CaptureLoss } from '../plugin/hooks/capture-policy.ts'
 
 const busyTimeoutMs = 2500
 const sqliteBusy = 5
@@ -146,7 +147,18 @@ export function openArchiveDatabase(dataDirectory: string, archiveId: string) {
         PRAGMA user_version = 1;
         COMMIT;
       `)
-    } else if (version !== 1) throw new Error('Unsupported archive schema')
+    } else if (version !== 1 && version !== 2) throw new Error('Unsupported archive schema')
+    if (version !== 2) {
+      database.transaction(() => database.exec(`
+        CREATE TABLE IF NOT EXISTS capture_losses (
+          session_id TEXT NOT NULL, kind TEXT NOT NULL, source_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL, reason TEXT NOT NULL, recorded_at INTEGER NOT NULL,
+          PRIMARY KEY (session_id, kind, source_id, agent_id)
+        );
+        CREATE INDEX IF NOT EXISTS capture_losses_recorded ON capture_losses(recorded_at);
+        PRAGMA user_version = 2;
+      `))
+    }
     return database
   } catch (error) {
     database.close()
@@ -159,12 +171,9 @@ export function readCaptureSettings(database: Database) {
   return { ...defaultCaptureSettings, ...captureSettings.parse(JSON.parse(row?.value ?? '{}')) }
 }
 
-export function writeCapture(database: Database, identity: ProjectIdentity, events: IncomingEvidence[], dropped = 0, now = Date.now()) {
+export function writeCapture(database: Database, identity: ProjectIdentity, events: IncomingEvidence[], dropped = 0, now = Date.now(), losses: CaptureLoss[] = []) {
   return database.transaction(() => {
     if (database.query<{ paused: number }, []>('SELECT paused FROM archive_state WHERE id = 1').get()?.paused) return 0
-    if (dropped) {
-      database.run('UPDATE capture_health SET lost = lost + ?, last_failure_at = ? WHERE id = 1', [dropped, now])
-    }
     const policy = readCaptureSettings(database)
     const saveObservation = database.prepare(`
         INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
@@ -190,6 +199,17 @@ export function writeCapture(database: Database, identity: ProjectIdentity, even
         enqueueSynthesis.run(receipt.id)
       }
     }
+    if (losses.length) {
+      const saveLoss = database.prepare(`INSERT OR IGNORE INTO capture_losses
+        SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+          SELECT 1 FROM observations WHERE session_id = ? AND tool_use_id = ?
+        )`)
+      for (const { sessionId, kind, sourceId, agentId, reason } of losses) {
+        const key = JSON.stringify(['capture', kind, sourceId, agentId ?? null])
+        dropped += Number(saveLoss.run(sessionId, kind, sourceId, agentId ?? '', reason, now, sessionId, key).changes)
+      }
+    }
+    if (dropped) database.run('UPDATE capture_health SET lost = lost + ?, last_failure_at = ? WHERE id = 1', [dropped, now])
     return inserted
   })
 }

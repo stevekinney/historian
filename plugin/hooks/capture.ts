@@ -1,4 +1,4 @@
-import { maximumCaptureBatch, type CapturedEvent } from './capture-policy'
+import { maximumCaptureBatch, maximumCaptureLosses, type CapturedEvent, type CaptureLoss } from './capture-policy'
 
 type Details = Omit<CapturedEvent, 'projectRoot' | 'sessionId' | 'observedAt' | 'sequence'>
 type Context = { sessionId: string; projectRoot: string }
@@ -7,10 +7,18 @@ type Closing = { boundary?: CapturedEvent; unload: boolean }
 
 const bufferLimit = 128
 
+function reviewEvidence(event: CapturedEvent) {
+  return event.kind === 'turn.start' || event.kind === 'turn.complete' ||
+    (event.kind === 'session.append' && (event.actor === 'user' || event.actor === 'model' || event.actor === 'agent')) ||
+    (event.kind === 'tool.call' && (event.tool === 'test' || event.tool === 'build' || event.tool === 'git'))
+}
+
 /** Holds a bounded queue within one loaded Mod and writes it outside the event continuation. */
 export function createCapture() {
   let pending: CapturedEvent[] = []
   const gaps = new Map<string, Context & { dropped: number }>()
+  let losses: CaptureLoss[] = []
+  const retried = new WeakSet<CapturedEvent>()
   let sequence = 0
   let writing: Promise<void> | undefined
 
@@ -22,22 +30,34 @@ export function createCapture() {
     })
   }
 
+  function recordLoss({ projectRoot, sessionId, kind, sourceId, agentId, reason }: CaptureLoss) {
+    if (losses.length >= maximumCaptureLosses || !/^[\w.:-]{1,256}$/.test(sourceId) ||
+        (agentId !== undefined && !/^[\w.:-]{1,256}$/.test(agentId))) {
+      lose({ projectRoot, sessionId }, 1)
+    } else {
+      losses.push({ projectRoot, sessionId, kind, sourceId, agentId, reason })
+    }
+  }
+
+  function discard(predicate: (event: CapturedEvent) => boolean, reason: CaptureLoss['reason']) {
+    const routine = pending.findIndex(event => predicate(event) && !reviewEvidence(event))
+    const oldest = routine === -1 ? pending.findIndex(predicate) : routine
+    const [event] = pending.splice(oldest, 1)
+    if (event) recordLoss({ ...event, reason })
+  }
+
   async function flush(writer: Writer, closing?: Closing) {
     if (writing && !closing) return
     while (writing) await writing
     const boundary = closing?.boundary
-    const project = boundary?.projectRoot ?? pending[0]?.projectRoot ?? gaps.keys().next().value
+    const project = boundary?.projectRoot ?? pending[0]?.projectRoot ?? losses[0]?.projectRoot ?? gaps.keys().next().value
     if (project === undefined) return
     const capacity = maximumCaptureBatch - (boundary ? 1 : 0)
     if (boundary && closing?.unload) {
-      // An unloading Mod has one write left. Keep the latest evidence and the
-      // closing boundary together, and count the older events as a capture gap.
+      // An unloading Mod has one write left. Prefer review evidence and keep
+      // the closing boundary in the same bounded write.
       const excess = pending.filter(event => event.projectRoot === project).length - capacity
-      if (excess > 0) {
-        let remaining = excess
-        pending = pending.filter(event => event.projectRoot !== project || remaining-- <= 0)
-        lose(boundary, excess)
-      }
+      for (let index = 0; index < excess; index++) discard(event => event.projectRoot === project, 'shutdown_limit')
     }
     const batch: CapturedEvent[] = []
     for (let index = 0; index < pending.length && batch.length < capacity;) {
@@ -53,13 +73,24 @@ export function createCapture() {
     const gap = gaps.get(project)
     gaps.delete(project)
     const previousGaps = gap ? [gap] : []
+    const previousLosses = losses.filter(loss => loss.projectRoot === project)
+    losses = losses.filter(loss => loss.projectRoot !== project)
     const write = async () => {
       try {
-        const result = await writer(JSON.stringify({ events: batch, gaps: previousGaps }))
+        const result = await writer(JSON.stringify({ events: batch, gaps: previousGaps, losses: previousLosses }))
         if (result.exitCode !== 0) throw new Error('capture_write_failed')
       } catch {
         for (const previous of previousGaps) lose(previous, previous.dropped)
-        for (const event of batch) lose(event, 1)
+        for (const previous of previousLosses) recordLoss(previous)
+        const retry: CapturedEvent[] = []
+        for (const event of batch) {
+          if (!closing?.unload && !retried.has(event)) {
+            retried.add(event)
+            retry.push(event)
+          } else recordLoss({ ...event, reason: 'writer_failed' })
+        }
+        pending = [...retry, ...pending]
+        while (pending.length > bufferLimit) discard(() => true, 'buffer_full')
       }
     }
     writing = write()
@@ -85,11 +116,8 @@ export function createCapture() {
 
   function enqueue(origin: Context | undefined, details: Details) {
     if (!origin) return
-    if (pending.length >= bufferLimit) {
-      lose(origin, 1)
-      return
-    }
     pending.push(observe(origin, details))
+    if (pending.length > bufferLimit) discard(() => true, 'buffer_full')
   }
 
   /** Reserves space for the closing boundary in the final bounded write. */

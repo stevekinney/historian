@@ -13,9 +13,9 @@ if (process.argv.length !== 3 || !archive || !isAbsolute(archive)) {
 const database = new DatabaseSync(archive, { readOnly: true, timeout: 2500 })
 database.exec('PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;')
 const version = database.prepare('PRAGMA user_version').get()?.user_version
-if (version !== 1) {
+if (version !== 1 && version !== 2) {
   database.close()
-  console.error('The Node companion requires an existing Historian schema version 1 archive.')
+  console.error('The Node companion requires an existing Historian schema version 1 or 2 archive.')
   process.exit(1)
 }
 

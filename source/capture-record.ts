@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { evidencePath, excerpt, maximumCaptureBatch, maximumExcerptBytes } from '../plugin/hooks/capture-policy.ts'
+import { evidencePath, excerpt, maximumCaptureBatch, maximumCaptureLosses, maximumExcerptBytes } from '../plugin/hooks/capture-policy.ts'
 
 const identifier = z.string().min(1).max(256)
 const count = z.number().int().nonnegative()
@@ -42,10 +42,18 @@ export const incomingEvidence = context.extend({
   path: event.path && evidencePath(event.projectRoot, event.path) || undefined,
 }))
 
-export const captureBatch = z.object({
-  events: z.array(incomingEvidence).max(maximumCaptureBatch),
-  gaps: z.array(context.extend({ dropped: count.positive() })).max(maximumCaptureBatch).optional(),
+export const captureLoss = context.extend({
+  kind: captureKind,
+  sourceId: z.string().regex(/^[\w.:-]{1,256}$/),
+  agentId: z.string().regex(/^[\w.:-]{1,256}$/).optional(),
+  reason: z.enum(['invalid_event', 'writer_failed', 'buffer_full', 'shutdown_limit']),
 })
+export const captureEnvelope = z.object({
+  events: z.array(z.unknown()).max(maximumCaptureBatch),
+  gaps: z.array(context.extend({ dropped: count.positive() })).max(maximumCaptureBatch).optional(),
+  losses: z.array(captureLoss).max(maximumCaptureLosses).optional(),
+})
+export const captureBatch = captureEnvelope.extend({ events: z.array(incomingEvidence).max(maximumCaptureBatch) })
 
 export type IncomingEvidence = z.infer<typeof incomingEvidence>
 

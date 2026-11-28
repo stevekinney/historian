@@ -1,5 +1,6 @@
 export const maximumExcerptBytes = 2048
 export const maximumCaptureBatch = 16
+export const maximumCaptureLosses = 128
 
 export type CaptureKind =
   | 'session.start' | 'session.end' | 'session.compact' | 'session.stop'
@@ -22,6 +23,10 @@ export type CapturedEvent = {
   durationMs?: number
   relatedAgentId?: string
   usage?: { input: number; output: number; cacheRead: number; cacheWrite: number }
+}
+
+export type CaptureLoss = Pick<CapturedEvent, 'projectRoot' | 'sessionId' | 'kind' | 'sourceId' | 'agentId'> & {
+  reason: 'invalid_event' | 'writer_failed' | 'buffer_full' | 'shutdown_limit'
 }
 
 const privatePath = /(?:^|[/\\])(?:\.env(?:\.[^/\\]+)?|\.npmrc|\.netrc|\.ssh|\.aws|credentials(?:\.json)?|secrets?(?:\.[^/\\]+)?|id_(?:rsa|ed25519)|[^/\\]+\.(?:pem|key|p12|pfx))(?:$|[/\\])/i

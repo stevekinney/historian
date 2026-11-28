@@ -96,7 +96,7 @@ test('persists the final turn and session boundary before forwarding shutdown', 
 test('a full shutdown queue retains the final turn and reports the older events it could not write', async ($, on) => {
   const project = '/actual-project'
   const session = 'closing-session'
-  const batches: { events: { kind: string; turnId?: string }[]; gaps: { dropped: number }[] }[] = []
+  const batches: { events: { kind: string; turnId?: string }[]; losses: { sourceId: string; reason: string }[] }[] = []
   mock.clock(on)
   on('session.id', () => ({ value: session }))
   on('session.root', () => ({ value: project }))
@@ -124,7 +124,8 @@ test('a full shutdown queue retains the final turn and reports the older events 
     { kind: 'turn.complete', turnId: 'closing-8' },
     { kind: 'session.end' },
   ])
-  expect(batch.gaps).toEqual([{ projectRoot: project, sessionId: session, dropped: 4 }])
+  expect(batch.losses).toHaveLength(4)
+  expect(batch.losses.every(loss => loss.reason === 'shutdown_limit')).toBe(true)
 })
 
 

@@ -9,6 +9,7 @@ import { archiveFilename } from '../source/archive-storage'
 import { captureBatch } from '../source/capture-record'
 import { resolveProject } from '../source/project-identity'
 import { createSynthesisWorker } from '../plugin/hooks/synthesis-worker'
+import { createCapture } from '../plugin/hooks/capture'
 import { z } from 'zod'
 
 test('capture policy excludes credentials, credential paths and partial UTF-8', () => {
@@ -34,6 +35,81 @@ test('capture policy excludes credentials, credential paths and partial UTF-8', 
     '/work/.env.production', 'nested/secrets.json', '/other/src/app.ts', '../escape', 'line\nbreak', 'path\\file',
     'historian-exports/history.md', '.git/config',
   ]) expect(evidencePath('/work', path)).toBeUndefined()
+})
+
+test('keeps cited review evidence across an invalid event and an unacknowledged write', async () => {
+  const projectRoot = realpathSync(mkdtempSync(join(tmpdir(), 'historian-review-capture-')))
+  const data = join(projectRoot, 'archive')
+  const host = resolve('source/capture-writer.ts')
+  const session = { projectRoot, sessionId: 'review-session' }
+  const capture = createCapture()
+  capture.enqueue(session, { kind: 'turn.start', actor: 'user', sourceId: 'opening', turnId: 'review-turn',
+    text: 'Add a merge guard that checks review state.' })
+  capture.enqueue(session, { kind: 'tool.call', actor: 'tool', sourceId: 'verified', turnId: 'review-turn',
+    tool: 'test', outcome: 'success' })
+  capture.enqueue(session, { kind: 'turn.complete', actor: 'model', sourceId: 'outcome', turnId: 'review-turn',
+    outcome: 'completed', text: 'The guard rejects an unresolved review thread.' })
+  let attempts = 0
+  try {
+    async function writer(input: string) {
+      const batch = JSON.parse(input)
+      batch.events.splice(1, 0, { ...session, kind: 'tool.call', actor: 'tool', sourceId: 'bad-duration',
+        observedAt: Date.now(), sequence: 99, durationMs: -1, text: 'fixture-invalid-private-body' })
+      const written = Bun.spawnSync(['bun', host], {
+        cwd: projectRoot, env: { ...process.env, HISTORIAN_DATA_DIRECTORY: data, HISTORIAN_CAPTURE_MODE: 'mod' },
+        stdin: Buffer.from(JSON.stringify(batch)),
+      })
+      expect(written.exitCode, written.stderr.toString()).toBe(0)
+      expect(written.stderr.toString()).toBe('')
+      return { exitCode: attempts++ === 0 ? 1 : 0 }
+    }
+    await capture.flush(writer)
+    await capture.flush(writer)
+    expect(attempts).toBe(2)
+    const archive = openArchive(data, resolveProject(projectRoot, data))
+    using _cleanup = { [Symbol.dispose]: archive.close }
+    const history = archive.history()
+    expect(history.map(({ receipt }) => 'sourceId' in receipt && receipt.sourceId)).toEqual(['opening', 'verified', 'outcome'])
+    const status = archive.status()
+    expect(status).toMatchObject({ observations: 3, pending: 1, lost: 1, captureLosses: [{
+      session: session.sessionId, kind: 'tool.call', sourceId: 'bad-duration', reason: 'invalid_event',
+    }] })
+    expect(JSON.stringify({ history, status })).not.toContain('fixture-invalid-private-body')
+    const evidenceIds = history.map(row => row.receipt.id)
+    const review = archive.recordProcessReview(archive.bind({ ...session, toolUseId: 'save-review', operation: 'record_process_review' }), {
+      scope: { session: session.sessionId },
+      findings: [{ stage: 'code-review', kind: 'observation', text: 'The guard refuses unresolved reviews.', evidenceIds }],
+      gaps: [], proposals: [], assessments: [],
+    })
+    expect(archive.pane({ limit: 5, offset: 0 }, false, undefined, { action: 'read', reviewId: review.id }))
+      .toMatchObject({ review: { findings: [{ evidenceIds }] } })
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('preserves review evidence and the closing boundary when the final batch fills', async () => {
+  const capture = createCapture()
+  const session = { projectRoot: '/project', sessionId: 'review-session' }
+  capture.enqueue(session, { kind: 'turn.start', actor: 'user', sourceId: 'opening' })
+  capture.enqueue(session, { kind: 'tool.call', actor: 'tool', sourceId: 'verified', tool: 'test', outcome: 'success' })
+  capture.enqueue(session, { kind: 'turn.complete', actor: 'model', sourceId: 'outcome' })
+  for (let index = 0; index < 16; index++) {
+    capture.enqueue(session, { kind: 'tool.call', actor: 'tool', sourceId: `edit-${index}`, tool: 'Edit' })
+  }
+  let calls = 0
+  await capture.finish(session, { kind: 'session.end', actor: 'host', sourceId: 'close' }, async input => {
+    const batch = captureBatch.parse(JSON.parse(input))
+    expect(batch.events.map(event => event.sourceId)).toEqual([
+      'opening', 'verified', 'outcome', ...Array.from({ length: 12 }, (_, index) => `edit-${index + 4}`), 'close',
+    ])
+    expect(batch.losses).toEqual(Array.from({ length: 4 }, (_, index) => ({
+      ...session, kind: 'tool.call', sourceId: `edit-${index}`, reason: 'shutdown_limit',
+    })))
+    calls++
+    return { exitCode: 0 }
+  }, true)
+  expect(calls).toBe(1)
 })
 
 test('writer deduplicates replay, stores per-agent sequence, rejects unallowlisted fields and honors pause', () => {
@@ -78,7 +154,7 @@ test('writer deduplicates replay, stores per-agent sequence, rejects unallowlist
     const identity = resolveProject(projectRoot)
     {
       using captured = new Database(archiveFilename(data, identity.archiveId), { readonly: true })
-      expect(captured.query('PRAGMA user_version').get()).toEqual({ user_version: 1 })
+      expect(captured.query('PRAGMA user_version').get()).toEqual({ user_version: 2 })
       expect(captured.query("SELECT name FROM sqlite_schema WHERE name = 'synthesis_result'").get()).toBeNull()
       expect(captured.query('SELECT count(*) AS count FROM observations').get()).toEqual({ count: payload.events.length })
     }

@@ -187,7 +187,9 @@ try {
       count(note) AS notes, count(image_sha256) AS attachments FROM observations
   `).get()
   assert(counts && typeof counts.observations === 'number' && typeof counts.sessions === 'number')
-  const expected = { schemaVersion: 1, ...counts, observations: counts.observations, sessions: counts.sessions }
+  const schemaVersion = snapshot.prepare('PRAGMA user_version').get()?.user_version
+  assert(schemaVersion === 1 || schemaVersion === 2)
+  const expected = { schemaVersion, ...counts, observations: counts.observations, sessions: counts.sessions }
   const observation = snapshot.prepare(`
     SELECT id, session_id, result FROM observations
     WHERE json_extract(result, '$.kind') = 'tool.call'
@@ -208,7 +210,7 @@ try {
   writeFileSync(config, `model = "fixture-model"\nmodel_provider = "fixture"\n[features]\nhooks = true\n[model_providers.fixture]\nname = "Fixture"\nbase_url = "http://127.0.0.1:${address.port}/v1"\nwire_api = "responses"\n[mcp_servers.historian_node]\ncommand = ${JSON.stringify(command.command)}\nargs = ${JSON.stringify(command.args)}\n`)
   writeFileSync(join(hostEnvironment.CODEX_HOME, 'hooks.json'), JSON.stringify({ hooks: await sessionHook('codex') }))
   const codexSession = await verifyCodex(locate('codex'), expected, expectedOutcome)
-  const claudeExpected = { ...expected, observations: expected.observations + 2, sessions: expected.sessions + 2 }
+  const claudeExpected = { ...expected, schemaVersion: 2, observations: expected.observations + 2, sessions: expected.sessions + 2 }
   await verifyClaude(locate('claude'))
   using recorded = new DatabaseSync(archive, { readOnly: true })
   const rows = recorded.prepare(`
@@ -221,6 +223,7 @@ try {
     { session_id: 'codex:' + codexSession, host: 'codex', kind: 'session.start', archive: archiveId },
   ])
   assert.equal(recorded.prepare('SELECT count(*) AS count FROM observations').get()?.count, claudeExpected.observations)
+  assert.equal(recorded.prepare('PRAGMA user_version').get()?.user_version, claudeExpected.schemaVersion)
   assert.equal(recorded.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok')
   console.log('Claude Code and Codex recorded distinct session starts in the same existing archive. ' + JSON.stringify(claudeExpected))
 

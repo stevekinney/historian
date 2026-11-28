@@ -1,9 +1,12 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { captureBatch, type IncomingEvidence } from './capture-record.ts'
+import { captureEnvelope, captureLoss, incomingEvidence, type IncomingEvidence } from './capture-record.ts'
+import type { CaptureLoss } from '../plugin/hooks/capture-policy.ts'
 import { resolveProject } from './project-identity.ts'
 import { readEnvelope } from './read-envelope.ts'
 import { captureEnabled, fallbackEvidence, fallbackHosts } from './fallback-capture.ts'
+
+type CaptureGroup = { events: IncomingEvidence[]; dropped: number; losses: CaptureLoss[] }
 
 /** Writes one bounded batch from the selected host. */
 export async function runCapture(args: string[]) {
@@ -17,24 +20,35 @@ export async function runCapture(args: string[]) {
     if (!captureEnabled(host)) process.exit(0)
     const input = await readEnvelope(524_288)
     const event = host === 'mod' ? undefined : fallbackEvidence(host, input)
-    const batch = host === 'mod' ? captureBatch.parse(input) : { events: event ? [event] : [], gaps: [] }
-    const projects = new Map<string, { events: IncomingEvidence[]; dropped: number }>()
-    for (const event of batch.events) {
-      const project = projects.get(event.projectRoot) ?? { events: [], dropped: 0 }
-      project.events.push(event)
-      projects.set(event.projectRoot, project)
+    const batch = host === 'mod' ? captureEnvelope.parse(input) : { events: event ? [event] : [], gaps: [], losses: [] }
+    const projects = new Map<string, CaptureGroup>()
+    function group(root: string) {
+      const project = projects.get(root)
+      if (project) return project
+      const created: CaptureGroup = { events: [], dropped: 0, losses: [] }
+      projects.set(root, created)
+      return created
     }
-    for (const gap of batch.gaps ?? []) {
-      const project = projects.get(gap.projectRoot) ?? { events: [], dropped: 0 }
-      project.dropped += gap.dropped
-      projects.set(gap.projectRoot, project)
+    let unattributed = false
+    for (const value of batch.events) {
+      const parsed = incomingEvidence.safeParse(value)
+      if (parsed.success) group(parsed.data.projectRoot).events.push(parsed.data)
+      else {
+        const loss = captureLoss.safeParse({ ...(typeof value === 'object' ? value : {}), reason: 'invalid_event' })
+        if (loss.success) group(loss.data.projectRoot).losses.push(loss.data)
+        else unattributed = true
+      }
     }
+    for (const gap of batch.gaps ?? []) group(gap.projectRoot).dropped += gap.dropped
+    for (const loss of batch.losses ?? []) group(loss.projectRoot).losses.push(loss)
+    if (unattributed && !projects.size) throw new Error('historian_capture_invalid_event')
+    if (unattributed) console.error('historian_capture_event_unattributed')
     if (!projects.size) return
     const { openArchiveDatabase, writeCapture } = await import('./archive-storage.ts')
-    for (const [projectRoot, { events, dropped }] of projects) {
+    for (const [projectRoot, { events, dropped, losses }] of projects) {
       const identity = resolveProject(projectRoot, dataDirectory)
       using database = openArchiveDatabase(dataDirectory, identity.archiveId)
-      writeCapture(database, identity, events, dropped)
+      writeCapture(database, identity, events, dropped, Date.now(), losses)
     }
   } catch {
     console.error('historian_capture_write_failed')

@@ -289,6 +289,10 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         ...database.query<{ lost: number; lastFailureAt: number | null }, []>(
           'SELECT lost, last_failure_at AS lastFailureAt FROM capture_health WHERE id = 1',
         ).get(),
+        captureLosses: database.query<{ session: string; kind: string; sourceId: string; agentId: string; reason: string; at: number }, []>(
+          `SELECT session_id AS session, kind, source_id AS sourceId, agent_id AS agentId, reason, recorded_at AS at
+          FROM capture_losses ORDER BY recorded_at DESC, rowid DESC LIMIT 30`,
+        ).all(),
         ...database.query<{ lastWrite: number | null; observations: number; pending: number }, []>(
           `SELECT max(recorded_at) AS lastWrite, count(*) AS observations,
             (SELECT count(*) FROM synthesis_jobs WHERE status = 'pending') AS pending FROM observations`,
@@ -323,6 +327,7 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         database.run('DELETE FROM images')
         database.run('UPDATE synthesis_owner_budget SET remaining = 0')
         database.run('UPDATE capture_health SET lost = 0, last_failure_at = NULL WHERE id = 1')
+        database.run('DELETE FROM capture_losses')
       })
       database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
     },
