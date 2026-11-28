@@ -33,7 +33,7 @@ function toolError(code: string) {
 /** Starts the local tool server with the selected host's attribution contract. */
 export async function serveHistorian(dataDirectory: string, codex: boolean) {
   const claudeProjectDirectory = codex ? undefined : z.string().min(1).parse(process.env.CLAUDE_PROJECT_DIR)
-  let projectIdentity = claudeProjectDirectory ? resolveProject(claudeProjectDirectory) : undefined
+  let projectIdentity = claudeProjectDirectory ? resolveProject(claudeProjectDirectory, dataDirectory) : undefined
   let boundTurn: { threadId: string; turnId: string } | undefined
 
   function codexContext(metadata: unknown) {
@@ -54,7 +54,7 @@ export async function serveHistorian(dataDirectory: string, codex: boolean) {
 
   function getProject() {
     if (!projectIdentity) throw new ArchiveError('historian_context_unavailable')
-    const current = resolveProject(claudeProjectDirectory ?? projectIdentity.projectRoot)
+    const current = resolveProject(claudeProjectDirectory ?? projectIdentity.projectRoot, dataDirectory)
     if (current.archiveId !== projectIdentity.archiveId || current.projectRoot !== projectIdentity.projectRoot ||
         current.worktreeRoot !== projectIdentity.worktreeRoot) {
       throw new ArchiveError('historian_context_unavailable')
@@ -103,7 +103,7 @@ export async function serveHistorian(dataDirectory: string, codex: boolean) {
         if (!isAbsolute(cwd)) return toolError('historian_context_unavailable')
         const projectDirectory = realpathSync(cwd)
         if (projectIdentity && projectDirectory !== projectIdentity.projectRoot) return toolError('historian_context_unavailable')
-        const identity = resolveProject(projectDirectory)
+        const identity = resolveProject(projectDirectory, dataDirectory)
         if (projectIdentity && (projectIdentity.archiveId !== identity.archiveId || projectIdentity.worktreeRoot !== identity.worktreeRoot)) {
           return toolError('historian_context_unavailable')
         }

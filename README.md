@@ -10,6 +10,8 @@ The portable release packages require Node.js 24 or later. Bun is needed to buil
 
 Archive files live under `~/.local/share/historian/projects/<archive-id>/`. Set `HISTORIAN_DATA_DIRECTORY` to an absolute path to change the data location. Git projects use a marker inside Git's common directory. A read-only Git directory with an existing marker can reopen its archive. An unmarked read-only Git directory returns an identity error. Directory projects use their canonical path. Moving a clone to a new location opens a separate archive. The earlier archive remains on disk. Prototype receipts remain in the original `host-contract` directory.
 
+If Historian is already recording a directory when you initialize Git there, it continues using the same archive and records Git provenance on new entries. Linked worktrees share that archive. If Git metadata lives outside the project directory, open Historian from the primary checkout before recording in a linked worktree. Independent clones, including replacements at the same path, keep separate histories. Previously split archives still open independently. When backing up Historian's data directory, keep its `lineage/` metadata alongside `projects/`.
+
 ## Prepare release packages
 
 Run `bun install --frozen-lockfile` and `bun run build:release` to build two portable marketplace ZIPs under `release/node/`. Each host gets a ZIP with the same JavaScript bundle, a launcher, and dependency license notices. The default install uses Node.js 24 or later on `PATH`.

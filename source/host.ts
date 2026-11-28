@@ -21,7 +21,7 @@ if (process.argv[2] === 'runtime') {
 } else if (process.argv[2] === 'bind') {
   if (!captureEnabled('mod')) process.exit(1)
   const context = bindingInput.parse(await readEnvelope(16_384))
-  const archive = openArchive(dataDirectory, resolveProject(context.projectRoot))
+  const archive = openArchive(dataDirectory, resolveProject(context.projectRoot, dataDirectory))
   try {
     console.log(archive.bind(context))
   } finally {
@@ -34,7 +34,7 @@ if (process.argv[2] === 'runtime') {
   }
   try {
     const input = z.object({ projectRoot: z.string(), command: z.unknown() }).parse(await readEnvelope(524_288))
-    const archive = openArchive(dataDirectory, resolveProject(input.projectRoot))
+    const archive = openArchive(dataDirectory, resolveProject(input.projectRoot, dataDirectory))
     try {
       console.log(JSON.stringify(archive.synthesize(input.command)))
     } finally {
@@ -50,7 +50,7 @@ if (process.argv[2] === 'runtime') {
       projectRoot: z.string().min(1), filters: historyFilters, decisionsOnly: z.boolean(),
       recordId: recordReference.optional(), archiveId: z.string().optional(), process: processAction.optional(),
     }).parse(await readEnvelope(16_384))
-    const identity = resolveProject(input.projectRoot)
+    const identity = resolveProject(input.projectRoot, dataDirectory)
     if (input.archiveId && input.archiveId !== identity.archiveId ||
         ((input.process?.action === 'experiment' || input.process?.action === 'outcome') && !input.archiveId)) {
       throw new ArchiveError('historian_context_unavailable')
@@ -81,7 +81,7 @@ if (process.argv[2] === 'runtime') {
   if (command !== 'status' && command !== 'history' && command !== 'decisions' && command !== 'pause' && command !== 'resume' && command !== 'purge' && command !== 'configure' && command !== 'correct' && command !== 'authorize-synthesis') {
     throw new Error('Expected status, history, decisions, pause, resume, configure <json>, correct <record-id>, authorize-synthesis <requests>, or purge <archive-id>')
   }
-  const archive = openArchive(dataDirectory, resolveProject(process.cwd()))
+  const archive = openArchive(dataDirectory, resolveProject(process.cwd(), dataDirectory))
   try {
     if (command === 'pause' || command === 'resume') archive.setPaused(command === 'pause')
     if (command === 'purge') archive.purge(confirmation)

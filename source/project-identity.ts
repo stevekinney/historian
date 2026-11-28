@@ -1,9 +1,12 @@
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, constants, fsyncSync, linkSync, openSync, readFileSync, readSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 
 const markerName = 'historian-clone-id'
+const cloneMarkerPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/
+const archivePattern = /^[\da-f]{64}$/
+const lineagePattern = /^(\d+:\d+:\d+):([\da-f]{64})$/
 const gitVariables = /^(GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|GRAFT_FILE|SHALLOW_FILE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS|PREFIX|CONFIG(_COUNT|_PARAMETERS|_KEY_\d+|_VALUE_\d+)?))$/
 
 export class ArchiveError extends Error {}
@@ -21,7 +24,7 @@ function code(error: unknown) {
   return error instanceof Error && 'code' in error ? error.code : undefined
 }
 
-function readMarker(path: string) {
+function readMarker(path: string, pattern: RegExp) {
   let descriptor: number
   try {
     descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
@@ -30,10 +33,10 @@ function readMarker(path: string) {
     throw error
   }
   try {
-    const buffer = Buffer.alloc(37)
+    const buffer = Buffer.alloc(257)
     const length = readSync(descriptor, buffer, 0, buffer.length, 0)
     const marker = buffer.toString('utf8', 0, length)
-    if (!/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(marker)) {
+    if (length === buffer.length || !pattern.test(marker)) {
       throw new ArchiveError('historian_invalid_clone_marker')
     }
     return marker
@@ -42,12 +45,10 @@ function readMarker(path: string) {
   }
 }
 
-function cloneMarker(commonDirectory: string) {
-  const path = join(commonDirectory, markerName)
-  const existing = readMarker(path)
+function setMarker(path: string, pattern: RegExp, marker: string) {
+  const existing = readMarker(path, pattern)
   if (existing) return existing
-  const marker = randomUUID()
-  const temporary = join(commonDirectory, markerName + '.' + marker)
+  const temporary = path + '.' + randomUUID()
   let descriptor: number
   try {
     descriptor = openSync(temporary, 'wx', 0o600)
@@ -69,7 +70,7 @@ function cloneMarker(commonDirectory: string) {
       linkSync(temporary, path)
     } catch (error) {
       if (code(error) !== 'EEXIST') throw error
-      const winner = readMarker(path)
+      const winner = readMarker(path, pattern)
       if (!winner) throw new ArchiveError('historian_clone_identity_changed')
       return winner
     }
@@ -79,8 +80,63 @@ function cloneMarker(commonDirectory: string) {
   }
 }
 
+function archiveId(parts: string[]) {
+  return createHash('sha256').update(JSON.stringify(['historian-project-v1', ...parts])).digest('hex')
+}
+
+function lineageDirectory(dataDirectory: string) {
+  if (!isAbsolute(dataDirectory)) throw new ArchiveError('historian_invalid_archive_location')
+  const lineage = join(dataDirectory, 'lineage')
+  mkdirSync(lineage, { recursive: true, mode: 0o700 })
+  return lineage
+}
+
+function lineageArchive(dataDirectory: string, lineage: string, root: string, gitId?: string, canAdopt?: () => boolean) {
+  const { dev, ino, birthtimeNs } = statSync(root, { bigint: true })
+  const fingerprint = [dev, ino, birthtimeNs].join(':')
+  function readOrSet(id: string) {
+    const [, owner, archive] = lineagePattern.exec(setMarker(join(lineage, id), lineagePattern, fingerprint + ':' + (gitId ?? id)))!
+    return { owner, archive }
+  }
+  let directoryId = archiveId(['directory', root])
+  let selected = readOrSet(directoryId)
+  if (selected.owner !== fingerprint) {
+    directoryId = archiveId(['directory', root, fingerprint])
+    selected = readOrSet(directoryId)
+    if (selected.owner !== fingerprint) throw new ArchiveError('historian_directory_identity_changed')
+  }
+  if (!gitId) return selected.archive
+  // An independently opened Git archive already has its own history. A
+  // directory archive can be adopted at most once, by this exact Git identity.
+  if (selected.archive !== directoryId) return gitId
+  const claim = join(lineage, directoryId + '.git')
+  const previous = readMarker(claim, archivePattern)
+  if (previous) return previous === gitId ? directoryId : gitId
+  if (existsSync(join(dataDirectory, 'projects', gitId, 'history.sqlite')) || !canAdopt?.()) return gitId
+  return setMarker(claim, archivePattern, gitId) === gitId ? directoryId : gitId
+}
+
+function beganWithGitInit(commonDirectory: string, isUnborn: boolean, hasRemote: () => boolean) {
+  try {
+    const descriptor = openSync(join(commonDirectory, 'logs', 'HEAD'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const buffer = Buffer.alloc(4096)
+      const length = readSync(descriptor, buffer, 0, buffer.length, 0)
+      const firstEntry = buffer.toString('utf8', 0, length).split('\n', 1)[0]
+      const action = firstEntry?.split('\t', 2)[1]
+      if (action?.startsWith('clone:')) return false
+      if (action?.startsWith('commit (initial):')) return true
+    } finally {
+      closeSync(descriptor)
+    }
+  } catch (error) {
+    if (code(error) !== 'ENOENT') throw error
+  }
+  return isUnborn && !hasRemote()
+}
+
 /** Resolves the clone's archive ID and the originating worktree and revision. */
-export function resolveProject(directory: string): ProjectIdentity {
+export function resolveProject(directory: string, dataDirectory?: string): ProjectIdentity {
   if (!isAbsolute(directory)) throw new ArchiveError('historian_invalid_project_directory')
   const projectRoot = realpathSync(directory)
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !gitVariables.test(key)))
@@ -94,12 +150,10 @@ export function resolveProject(directory: string): ProjectIdentity {
     'rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel',
     '--absolute-git-dir', '--verify', '--quiet', 'HEAD^{commit}',
   )
-  function archiveId(parts: string[]) {
-    return createHash('sha256').update(JSON.stringify(['historian-project-v1', ...parts])).digest('hex')
-  }
   if (repository.status !== 0 && repository.status !== 1) {
     if (repository.stderr && /^fatal: not a git repository\b/.test(repository.stderr)) {
-      return { kind: 'directory', archiveId: archiveId(['directory', projectRoot]), projectRoot, worktreeRoot: projectRoot, branch: null, commit: null }
+      const id = dataDirectory ? lineageArchive(dataDirectory, lineageDirectory(dataDirectory), projectRoot) : archiveId(['directory', projectRoot])
+      return { kind: 'directory', archiveId: id, projectRoot, worktreeRoot: projectRoot, branch: null, commit: null }
     }
     throw new ArchiveError('historian_git_identity_unavailable')
   }
@@ -112,11 +166,35 @@ export function resolveProject(directory: string): ProjectIdentity {
   }
   const canonicalCommonDirectory = realpathSync(commonDirectory)
   const worktreeRoot = realpathSync(topLevel)
-  const marker = cloneMarker(canonicalCommonDirectory)
+  const marker = setMarker(join(canonicalCommonDirectory, markerName), cloneMarkerPattern, randomUUID())
+  const gitId = archiveId(['git', canonicalCommonDirectory, marker])
+  let id = gitId
+  if (dataDirectory) {
+    const lineage = lineageDirectory(dataDirectory)
+    const route = join(lineage, gitId + '.archive')
+    const existing = readMarker(route, archivePattern)
+    if (existing) id = existing
+    else {
+      let primaryRoot: string | undefined = worktreeRoot
+      if (realpathSync(gitDirectory) !== canonicalCommonDirectory) {
+        const roots = git('worktree', 'list', '--porcelain', '-z')
+        const primary = roots.stdout.split('\0\0', 1)[0]?.split('\0')
+        if (roots.status !== 0 || !primary?.[0]?.startsWith('worktree ')) {
+          throw new ArchiveError('historian_git_identity_unavailable')
+        }
+        primaryRoot = primary.includes('bare') ? undefined : realpathSync(primary[0].slice('worktree '.length))
+        if (primaryRoot === canonicalCommonDirectory) primaryRoot = undefined
+      }
+      const candidate = primaryRoot ? lineageArchive(dataDirectory, lineage, primaryRoot, gitId,
+        () => beganWithGitInit(canonicalCommonDirectory, repository.status === 1,
+          () => git('config', '--local', '--get-regexp', '^remote\\..*\\.url$').status !== 1)) : gitId
+      id = setMarker(route, archivePattern, candidate)
+    }
+  }
   const head = readFileSync(join(gitDirectory, 'HEAD'), 'utf8').trim()
   return {
     kind: 'git',
-    archiveId: archiveId(['git', canonicalCommonDirectory, marker]),
+    archiveId: id,
     projectRoot,
     worktreeRoot,
     branch: head.startsWith('ref: refs/heads/') ? head.slice('ref: refs/heads/'.length) : null,

@@ -27,7 +27,7 @@ export async function localCommand(dataDirectory: string, args: string[]) {
     }]])) }
   }
   const input = argument === undefined ? {} : JSON.parse(argument)
-  const identity = resolveProject(process.cwd())
+  const identity = resolveProject(process.cwd(), dataDirectory)
   const archive = openArchive(dataDirectory, identity)
   function binding(tool: z.infer<typeof operation>) {
     return archive.bind({ projectRoot: identity.projectRoot, sessionId: 'local-owner', toolUseId: randomUUID(), operation: tool })

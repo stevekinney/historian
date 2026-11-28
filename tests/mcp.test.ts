@@ -107,6 +107,57 @@ test('stdio writes scoped notes and retains amendments and linked images', () =>
     })
   }))
 
+test('an open Claude MCP connection retains evidence and accepts Codex writes after git init', () =>
+  withStdio(async ({ project, archive, call }) => {
+    const request = { text: 'An opening choice.', retryKey: 'opening-choice' }
+    const receipt = z.object({ id: z.uuid(), archiveId: z.string() })
+    const data = join(project, '..', 'archive')
+    const capture = { events: [{
+      kind: 'session.append', sourceId: 'opening-prompt', projectRoot: project, sessionId: 'claude-opening',
+      actor: 'user', observedAt: Date.now(), sequence: 1, text: 'Start with the archive.',
+    }] }
+    function writeCapturedPrompt() {
+      const writer = Bun.spawnSync([process.execPath, resolve('source/host.ts'), 'capture'], {
+        cwd: project, env: { ...process.env, HISTORIAN_DATA_DIRECTORY: data, HISTORIAN_CAPTURE_MODE: 'mod' },
+        stdin: Buffer.from(JSON.stringify(capture)),
+      })
+      expect(writer.exitCode).toBe(0)
+    }
+    writeCapturedPrompt()
+    const opening = archive.history()[0].receipt
+    const first = receipt.parse((await call('record_note', request)).structuredContent)
+    const initialized = Bun.spawnSync(['git', 'init', '-q'], { cwd: project, env: { ...process.env, GIT_CONFIG_COUNT: '0' } })
+    expect(initialized.exitCode).toBe(0)
+    writeCapturedPrompt()
+    expect(receipt.parse((await call('record_note', request)).structuredContent)).toEqual(first)
+
+    const codex = new Client({ name: 'historian-codex-test', version: '1' })
+    const threadId = randomUUID()
+    const turnId = randomUUID()
+    try {
+      await codex.connect(new StdioClientTransport({
+        command: process.execPath, args: [resolve('source/host.ts'), 'serve', 'codex'], cwd: project,
+        env: { HISTORIAN_DATA_DIRECTORY: data },
+      }))
+      const bound = await codex.callTool({
+        name: 'bind_codex_turn', arguments: { cwd: project, session_id: threadId, turn_id: turnId },
+        _meta: { threadId },
+      })
+      expect(bound.isError).toBeFalsy()
+      const linked = await codex.callTool({
+        name: 'record_note', arguments: { text: 'A follow-up after Git initialization.', evidenceIds: [first.id] },
+        _meta: { callId: 'follow-up', 'x-codex-turn-metadata': { session_id: threadId, thread_id: threadId, turn_id: turnId } },
+      })
+      const next = receipt.parse(linked.structuredContent)
+      expect(next.archiveId).toBe(first.archiveId)
+      expect(archive.history().map(({ receipt }) => receipt.id)).toEqual([opening.id, first.id, next.id])
+      expect((await call('get_history', { id: next.id })).structuredContent)
+        .toMatchObject({ evidence: [{ id: first.id, text: request.text }] })
+    } finally {
+      await codex.close()
+    }
+  }))
+
 test('stdio paginates search and reopens frozen exports and cited episodes', () =>
   withStdio(async ({ archive, foreign, binding, call }) => {
     const request = { text: 'Pick SQLite for offline history.' }

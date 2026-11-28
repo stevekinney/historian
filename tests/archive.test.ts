@@ -34,9 +34,92 @@ function repository(path: string) {
 }
 
 function open(directory: string) {
-  const archive = openArchive(data, resolveProject(directory))
+  const archive = openArchive(data, resolveProject(directory, data))
   return { ...archive, [Symbol.dispose]: archive.close }
 }
+
+test('git init retains evidence, retry keys, and archive identity after the first commit', () => {
+  const checkout = join(fixture, 'checkout')
+  const linked = join(fixture, 'linked')
+  const clone = join(fixture, 'clone')
+  mkdirSync(checkout)
+  const previous = note(checkout, 'Pre-Git evidence.')
+  repository(checkout)
+  expect(note(checkout, 'Pre-Git evidence.')).toEqual(previous)
+  const current = note(checkout, 'Git evidence.', 'tool-2')
+  expect(current.archiveId).toBe(previous.archiveId)
+  expect(current.commit).toBe(git(checkout, 'rev-parse', 'HEAD'))
+  expect(previous.commit).toBeNull()
+  git(checkout, 'worktree', 'add', '-b', 'linked-branch', linked)
+  git(fixture, 'clone', checkout, clone)
+  using fromLinked = open(linked)
+  using fromClone = open(clone)
+  expect(fromLinked.history().map(row => row.receipt)).toEqual([previous, current])
+  expect(fromClone.history()).toEqual([])
+  expect(fromClone.status().archiveId).not.toBe(previous.archiveId)
+
+  renameSync(checkout, join(fixture, 'old-checkout'))
+  git(fixture, 'clone', clone, checkout)
+  using replacement = open(checkout)
+  expect(replacement.history()).toEqual([])
+  expect(replacement.status().archiveId).not.toBe(previous.archiveId)
+})
+
+test('cloning into a previously recorded empty directory does not adopt its history', () => {
+  const origin = join(fixture, 'origin')
+  const checkout = join(fixture, 'checkout')
+  repository(origin)
+  mkdirSync(checkout)
+  const previous = note(checkout, 'Directory-only evidence.')
+  git(fixture, 'clone', origin, checkout)
+  using fromClone = open(checkout)
+  expect(fromClone.status().archiveId).not.toBe(previous.archiveId)
+  expect(fromClone.history()).toEqual([])
+})
+
+test('a separate Git directory retains lineage for its linked worktrees', () => {
+  const checkout = join(fixture, 'checkout')
+  const linked = join(fixture, 'linked')
+  mkdirSync(checkout)
+  const previous = note(checkout, 'Pre-Git evidence.')
+  git(checkout, 'init', '--separate-git-dir', join(fixture, 'metadata'))
+  git(checkout, '-c', 'user.name=Historian', '-c', 'user.email=historian@example.invalid', 'commit', '--allow-empty', '-m', 'Fixture')
+  expect(resolveProject(checkout, data).archiveId).toBe(previous.archiveId)
+  git(checkout, 'worktree', 'add', '-b', 'linked-branch', linked)
+  using fromLinked = open(linked)
+  expect(fromLinked.history().map(row => row.receipt)).toEqual([previous])
+})
+
+test('a second Git identity in the same directory cannot adopt an archive already claimed', () => {
+  const checkout = join(fixture, 'checkout')
+  mkdirSync(checkout)
+  const previous = note(checkout, 'Evidence for the original project.')
+  git(checkout, 'init')
+  expect(resolveProject(checkout, data).archiveId).toBe(previous.archiveId)
+  renameSync(join(checkout, '.git'), join(fixture, 'previous-git'))
+  git(checkout, 'init')
+  using replacement = open(checkout)
+  expect(replacement.status().archiveId).not.toBe(previous.archiveId)
+  expect(replacement.history()).toEqual([])
+})
+
+test('preserves a Git archive that already exists when directory history is separate', () => {
+  const checkout = join(fixture, 'checkout')
+  mkdirSync(checkout)
+  const previous = note(checkout, 'Original directory history.')
+  repository(checkout)
+  const identity = resolveProject(checkout)
+  const legacy = openArchive(data, identity)
+  let existing
+  try {
+    existing = legacy.record('record_note', legacy.bind({ ...context, projectRoot: checkout }), 'Existing Git history.')
+  } finally {
+    legacy.close()
+  }
+  using current = open(checkout)
+  expect(current.history().map(row => row.receipt.id)).toEqual([existing.id])
+  expect(current.status().archiveId).not.toBe(previous.archiveId)
+})
 
 function note(directory: string, text: string, toolUseId: string = context.toolUseId) {
   using archive = open(directory)

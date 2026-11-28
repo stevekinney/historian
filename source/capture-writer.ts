@@ -32,7 +32,7 @@ export async function runCapture(args: string[]) {
     if (!projects.size) return
     const { openArchiveDatabase, writeCapture } = await import('./archive-storage.ts')
     for (const [projectRoot, { events, dropped }] of projects) {
-      const identity = resolveProject(projectRoot)
+      const identity = resolveProject(projectRoot, dataDirectory)
       using database = openArchiveDatabase(dataDirectory, identity.archiveId)
       writeCapture(database, identity, events, dropped)
     }
