@@ -56,6 +56,21 @@ function bundleNode(directory: string) {
   run([process.execPath, 'build', 'source/host.ts', '--target=node', '--format=esm',
     '--define', 'process.versions.bun=undefined', '--minify-syntax', '--metafile=' + metafile,
     '--outfile=' + join(directory, 'historian.mjs')])
+  writeBundleNotices(metafile, join(directory, 'dependency-licenses.txt'))
+}
+
+function bundleTimeline(directory: string) {
+  const metafile = join(staging, 'timeline-metafile.json')
+  const bundle = join(staging, 'timeline.js')
+  run([process.execPath, 'build', 'source/codex-timeline-view.ts', '--target=browser', '--format=esm',
+    '--minify', '--metafile=' + metafile, '--outfile=' + bundle])
+  const script = readFileSync(bundle, 'utf8').replaceAll(/<\/script/gi, '<\\/script')
+  const template = readFileSync('codex-plugin/timeline.html', 'utf8')
+  writeFileSync(join(directory, 'timeline.html'), template.replace('<!-- app-script -->', () => '<script type="module">' + script + '</script>'))
+  writeBundleNotices(metafile, join(directory, 'timeline-licenses.txt'))
+}
+
+function writeBundleNotices(metafile: string, output: string) {
   const { inputs } = z.object({ inputs: z.record(z.string(), z.unknown()) }).parse(JSON.parse(readFileSync(metafile, 'utf8')))
   const packages = new Set(Object.keys(inputs).flatMap(input => {
     const root = /^(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//.exec(input)?.[1]
@@ -68,7 +83,7 @@ function bundleNode(directory: string) {
     assert(license, 'Missing bundled license for ' + name)
     return name + '@' + version + '\n\n' + readFileSync(join(root, license), 'utf8').trimEnd()
   })
-  writeFileSync(join(directory, 'dependency-licenses.txt'), notices.join('\n\n') + '\n')
+  writeFileSync(output, notices.join('\n\n') + '\n')
 }
 
 const output = resolve('release', nodeArchive ? 'node' : '')
@@ -81,6 +96,9 @@ const staging = mkdtempSync(join(release ? output : resolve('plugin'), '.histori
 try {
   const distribution = join(staging, 'dist')
   mkdirSync(distribution)
+  const timeline = join(staging, 'timeline')
+  mkdirSync(timeline)
+  bundleTimeline(timeline)
   cpSync(nodeArchive ? 'scripts/historian-node' : 'scripts/historian', join(distribution, 'historian'))
   chmodSync(join(distribution, 'historian'), 0o755)
   if (nodeArchive) bundleNode(distribution)
@@ -112,6 +130,7 @@ try {
       const destination = join(source, 'dist')
       mkdirSync(destination, { recursive: true })
       cpSync(distribution, destination, { recursive: true, force: true })
+      if (source === 'codex-plugin') cpSync(timeline, destination, { recursive: true, force: true })
     }
   } else {
     const artifacts: { filename: string; checksum: string }[] = []
@@ -133,6 +152,7 @@ try {
       for (const file of ['historian', ...runtimeFiles]) {
         cpSync(join(distribution, file), join(dist, file))
       }
+      if (host === 'codex') cpSync(timeline, dist, { recursive: true })
       writeMarketplace(marketplace, host, './historian')
       if (nodeArchive) {
         const destination = join(marketplaceTree, host)

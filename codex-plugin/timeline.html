@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Historian timeline</title>
+<style>
+:root{color-scheme:light dark;font:14px/1.5 system-ui,sans-serif;color:CanvasText;background:Canvas;--rule:color-mix(in srgb,CanvasText 18%,Canvas);--muted:color-mix(in srgb,CanvasText 72%,Canvas)}
+body{margin:0;padding:12px}
+main{max-width:850px;margin:auto;border:1px solid var(--rule);border-radius:14px;overflow:hidden}
+header{padding:16px 20px;border-bottom:1px solid var(--rule)}
+h1{font-size:1.35rem;margin:0}
+h2{font-size:1rem;margin:0 0 12px}
+small{color:var(--muted)}
+section,aside{padding:16px 20px;min-width:0}
+aside{border-top:1px solid var(--rule);background:color-mix(in srgb,CanvasText 4%,Canvas)}
+@media(min-width:640px){.layout{display:grid;grid-template-columns:1.15fr 1fr}aside{border-top:0;border-left:1px solid var(--rule)}}
+ol,ul{padding:0;margin:0;list-style:none}
+li+li{border-top:1px solid var(--rule)}
+button{color:inherit;font:inherit;cursor:pointer}
+li button{width:100%;background:transparent;border:0;padding:10px 8px;text-align:left;border-radius:6px}
+button:hover,button[aria-current=true]{background:color-mix(in srgb,Highlight 16%,Canvas)}
+button:focus-visible{outline:2px solid Highlight;outline-offset:2px}
+small,.entry-title{display:block}
+.entry-title{font-weight:600}
+#source-text{white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 10px}
+#back{margin-bottom:10px;padding:4px 8px;border:1px solid var(--rule);border-radius:6px;background:Canvas}
+#references{margin-top:12px}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Historian timeline</h1><small id="status" role="status">Loading archive…</small></header>
+<div class="layout">
+<section aria-label="Timeline"><ol id="timeline"></ol></section>
+<aside aria-labelledby="source-heading">
+<h2 id="source-heading" tabindex="-1">Source evidence</h2>
+<button type="button" id="back" hidden>Back to previous evidence</button>
+<p id="source-text" role="status">Select a timeline entry to read its source.</p>
+<small id="provenance"></small>
+<ul id="references" aria-label="Linked sources"></ul>
+</aside>
+</div>
+</main>
+<!-- app-script -->
+</body>
+</html>

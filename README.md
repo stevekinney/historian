@@ -23,7 +23,7 @@ sh /path/to/release/install-historian codex 0.1.1
 
 The installer checks the selected ZIP's SHA-256 before extracting it and registering the local marketplace. Installed marketplace files live under `~/.local/share/historian/marketplaces/` by default. Set `HISTORIAN_INSTALL_DIRECTORY` to choose another location. Review and trust the installed Codex hooks before starting a new session.
 
-Run `bun run verify:clean-install` to rehearse both Node installs with Bun off the hosts' `PATH` and loopback model fixtures. The verifier checks that a Claude MCP note, a Codex MCP note and screenshot, and a Codex hook event share one SQLite archive under distinct host sessions. It also checks that the Codex tools reject missing or conflicting host metadata. Set `HISTORIAN_TEST_NODE` to an absolute Node executable path to test a specific release. The release rehearsal builds the ZIPs once and verifies those same files on macOS and Linux, arm64 and x64, using Node 24.22.1.
+Run `bun run verify:clean-install` to rehearse both Node installs with Bun off the hosts' `PATH` and loopback model fixtures. The verifier checks that a Claude MCP note, a Codex MCP note and screenshot, and a Codex hook event share one SQLite archive under distinct host sessions. It also checks that the Codex tools reject missing or conflicting host metadata and that the installed timeline can read a decision and its linked Claude evidence. Set `HISTORIAN_TEST_NODE` to an absolute Node executable path to test a specific release. The release rehearsal builds the ZIPs once and verifies those same files on macOS and Linux, arm64 and x64, using Node 24.22.1.
 
 ### Install from the Lost Gradient marketplace
 
@@ -80,6 +80,10 @@ Run `/historian:open` in an interactive Claude Code session to open the current 
 Choose **Filters** to narrow all three views by text, topic, worktree path, session ID, or an inclusive UTC date range. Use `YYYY-MM-DD` for dates and leave a field blank to clear it. The header identifies the archive and reports capture state, known gaps, and pending synthesis jobs. Use **Refresh** to pick up new records.
 
 Choose **Evidence** to see the source, author, time, and supporting records. You can follow citations and revisions in the pane. **Back** returns to the row you opened on the same page with the same filters. In the terminal, use `1` through `4` to switch views, `5` through `9` to inspect visible-page history records, and `b` to go back. If the pane is shorter than the content, use Page Up and Page Down while it has focus.
+
+### Codex desktop timeline
+
+With Historian 0.1.2 installed, start a fresh chat in a trusted project, trust Historian's turn-binding hook, and ask Codex to open the Historian timeline. The panel shows recent entries from the project's shared archive. Select a decision, choose **Open linked evidence** to see the source and its host session, then choose **Back to previous evidence** to return to the selected row. If you reopen a chat after its local connection ends, ask Codex to open the timeline again.
 
 ## Track process experiments
 

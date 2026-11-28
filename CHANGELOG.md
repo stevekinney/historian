@@ -1,5 +1,9 @@
 # Historian release notes
 
+## 0.1.2 (unreleased)
+
+- The Codex desktop plugin bundles a local timeline. Open a project decision, follow its linked evidence from either host, and return to the same decision in the timeline.
+
 ## 0.1.1
 
 Historian keeps a local record of how a project took shape. Use the history to revisit decisions and their evidence, then turn recurring friction into a process experiment with a measurable outcome.

@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { z } from 'zod'
 
 const note = 'Installed Node plugin wrote this note.'
 const noteTool = 'mcp__plugin_historian_historian__record_note'
@@ -15,6 +16,60 @@ const notePrompt = 'Please record this note in Historian: ' + note
 export const codexNoteText = 'Installed Codex plugin wrote this note.'
 export const codexImagePath = 'historian-screenshot.png'
 export const codexImageBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4AWP4DwQACfsD/c8LaHIAAAAASUVORK5CYII=', 'base64')
+
+/** Checks the MCP App resource and the exact installed evidence round trip. */
+export async function verifyInstalledTimeline(codexInstall: string, project: string, environment: Record<string, string>, decision: string, source: string) {
+  const client = new Client({ name: 'historian-timeline-test', version: '1' })
+  try {
+    await client.connect(new StdioClientTransport({
+      command: join(codexInstall, 'dist/historian'), args: ['serve', 'codex'], cwd: codexInstall, env: environment,
+    }))
+    const { tools } = await client.listTools()
+    const timeline = tools.find(tool => tool.name === 'open_historian_timeline')
+    const uri = 'ui://historian/timeline.html'
+    assert.deepEqual(timeline?._meta?.ui, { resourceUri: uri })
+    assert(timeline?.annotations?.readOnlyHint)
+    assert.deepEqual(tools.find(tool => tool.name === 'read_timeline_evidence')?._meta?.ui, { visibility: ['app'] })
+    const { contents: [resource] } = await client.readResource({ uri })
+    assert.equal(resource.mimeType, 'text/html;profile=mcp-app')
+    assert('text' in resource && resource.text.includes('Back to previous evidence'))
+
+    const open = (_meta?: Record<string, unknown>) => client.callTool({ name: 'open_historian_timeline', _meta })
+    const threadId = randomUUID()
+    const turnId = randomUUID()
+    const metadata = { callId: 'timeline-test', 'x-codex-turn-metadata': { session_id: threadId, thread_id: threadId, turn_id: turnId } }
+    assert((await open(metadata)).isError, 'A model request cannot establish its own project binding.')
+    const binding = await client.callTool({
+      name: 'bind_codex_turn', arguments: { cwd: project, session_id: threadId, turn_id: turnId }, _meta: { threadId },
+    })
+    assert(!binding.isError)
+    assert((await open()).isError, 'An open request requires host metadata even after binding.')
+    const result = await open(metadata)
+    assert(!result.isError, JSON.stringify(result.content))
+    const { panel, entries } = z.object({ panel: z.uuid(), entries: z.array(z.object({ id: z.string() })) }).parse(result._meta)
+    assert(entries.some(entry => entry.id === decision))
+    assert(!JSON.stringify(result.content).includes(panel))
+
+    const read = (id: string, token = panel) => client.callTool({ name: 'read_timeline_evidence', arguments: { panel: token, id } })
+    assert((await read(decision, randomUUID())).isError)
+    assert((await read(randomUUID())).isError)
+    const record = z.object({ id: z.string(), references: z.array(z.object({ id: z.string() })), provenance: z.object({ session: z.string().nullish() }) })
+    const selectedResult = await read(decision)
+    assert(!selectedResult.isError, JSON.stringify(selectedResult.content))
+    const selected = record.parse(selectedResult._meta?.record)
+    assert.equal(selected.id, decision)
+    assert(selected.references.some(reference => reference.id === source))
+    const linkedResult = await read(source)
+    assert(!linkedResult.isError, JSON.stringify(linkedResult.content))
+    const linked = record.parse(linkedResult._meta?.record)
+    assert.equal(linked.id, source)
+    assert(linked.provenance.session && !linked.provenance.session.startsWith('codex:'))
+    assert.deepEqual(record.parse((await read(decision))._meta?.record), selected)
+    console.log('Installed Codex timeline resolved the decision, its linked Claude evidence, and the same decision again.')
+  } finally {
+    await client.close()
+  }
+}
 
 /** Checks the installed server with deliberately invalid MCP request metadata. */
 export async function verifyRejectedCodexWrites(codexInstall: string, project: string, environment: Record<string, string>) {

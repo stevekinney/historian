@@ -4,7 +4,7 @@ import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { z } from 'zod'
-import { codexImageBytes, codexImagePath, codexNoteText, verifyInstalledNodeHosts, verifyRejectedCodexWrites } from './verify-installed-node-hosts'
+import { codexImageBytes, codexImagePath, codexNoteText, verifyInstalledNodeHosts, verifyInstalledTimeline, verifyRejectedCodexWrites } from './verify-installed-node-hosts'
 
 const mode = process.argv[2]
 const nodeArchive = mode !== '--native'
@@ -139,7 +139,9 @@ try {
     const platforms = readdirSync(join(installPath, 'dist'), { withFileTypes: true })
       .filter(entry => entry.isDirectory()).map(entry => entry.name)
     if (nodeArchive) {
-      assert.deepEqual(readdirSync(join(installPath, 'dist')).sort(), ['dependency-licenses.txt', 'historian', 'historian.mjs'])
+      const expectedFiles = ['dependency-licenses.txt', 'historian', 'historian.mjs']
+      if (host === 'codex') expectedFiles.push('timeline-licenses.txt', 'timeline.html')
+      assert.deepEqual(readdirSync(join(installPath, 'dist')).sort(), expectedFiles)
       assert(!existsSync(join(installPath, 'node_modules')))
       assert(!readFileSync(join(installPath, 'dist/historian.mjs'), 'utf8').includes('bun:sqlite'))
       const generated = JSON.parse(run([launcher, 'local', 'hooks', host]))
@@ -193,7 +195,7 @@ try {
     rmSync(join(project, codexImagePath))
     const history = z.array(z.object({
       receipt: z.object({
-        archiveId: z.string(), sessionId: z.string(), kind: z.string().optional(), operation: z.string().optional(),
+        id: z.string(), archiveId: z.string(), sessionId: z.string(), kind: z.string().optional(), operation: z.string().optional(),
         projectRoot: z.string(), turnId: z.string().nullish(), toolUseId: z.string().optional(),
         image: z.object({ sha256: z.string(), originalSha256: z.string() }).optional(),
       }),
@@ -230,6 +232,10 @@ try {
       database.close();
     `, join(archives, claudeNote.receipt.archiveId, 'history.sqlite'), image.sha256]).trim()
     assert.equal(storedDigest, image.sha256)
+    const decision = z.object({ id: z.string() }).parse(JSON.parse(run([join(codexInstall, 'dist/historian'), 'local', 'note'], {
+      text: 'Keep the timeline in the shared archive.', kind: 'decision', evidenceIds: [claudeNote.receipt.id],
+    })))
+    await verifyInstalledTimeline(codexInstall, project, environment, decision.id, claudeNote.receipt.id)
     console.log('Codex record_note and save_image matched their host calls. Rejected calls left no observations.')
     console.log(`Shared archive ${claudeNote.receipt.archiveId}, Claude session ${sessions.claude}, Codex session ${codexStart.receipt.sessionId}.`)
   } else {

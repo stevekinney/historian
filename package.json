@@ -26,6 +26,7 @@
     "verify:clean-native-install": "bun tests/verify-clean-install.ts --native"
   },
   "dependencies": {
+    "@modelcontextprotocol/ext-apps": "2.0.4",
     "@modelcontextprotocol/sdk": "1.32.2",
     "jpeg-js": "0.4.4",
     "pngjs": "7.0.0",

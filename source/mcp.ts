@@ -6,6 +6,7 @@ import { z } from 'zod'
 import manifest from '../plugin/.claude-plugin/plugin.json' with { type: 'json' }
 import { openArchive, operation } from './archive.ts'
 import { artifactInput } from './artifact-snapshot.ts'
+import { registerCodexTimeline } from './codex-timeline.ts'
 import { historyFilters, historySelection, noteMetadata } from './history-lookup.ts'
 import { experimentHistoryInput, processReviewInput } from './process-review.ts'
 import { imageByteLimit } from './project-image.ts'
@@ -51,17 +52,23 @@ export async function serveHistorian(dataDirectory: string, codex: boolean) {
     return { sessionId: 'codex:' + thread_id, turnId: turn_id, toolUseId: parsed.callId }
   }
 
+  function getProject() {
+    if (!projectIdentity) throw new ArchiveError('historian_context_unavailable')
+    const current = resolveProject(claudeProjectDirectory ?? projectIdentity.projectRoot)
+    if (current.archiveId !== projectIdentity.archiveId || current.projectRoot !== projectIdentity.projectRoot ||
+        current.worktreeRoot !== projectIdentity.worktreeRoot) {
+      throw new ArchiveError('historian_context_unavailable')
+    }
+    return current
+  }
+
   const server = new McpServer({ name: manifest.name, version: manifest.version })
 
   function invoke(tool: z.infer<typeof operation>, binding: string | undefined, input: (archive: ReturnType<typeof openArchive>, token: string) => Record<string, unknown>, metadata?: unknown) {
     try {
       const context = codex ? codexContext(metadata) : undefined
-      if (!projectIdentity || (codex ? !context : !binding)) throw new ArchiveError('historian_context_unavailable')
-      const current = resolveProject(claudeProjectDirectory ?? projectIdentity.projectRoot)
-      if (current.archiveId !== projectIdentity.archiveId || current.projectRoot !== projectIdentity.projectRoot ||
-          current.worktreeRoot !== projectIdentity.worktreeRoot) {
-        throw new ArchiveError('historian_context_unavailable')
-      }
+      if (codex ? !context : !binding) throw new ArchiveError('historian_context_unavailable')
+      const current = getProject()
       const archive = openArchive(dataDirectory, current)
       try {
         const token = context ? archive.bind({ ...context, projectRoot: current.projectRoot, operation: tool }) : binding
@@ -83,6 +90,7 @@ export async function serveHistorian(dataDirectory: string, codex: boolean) {
   const writeBinding = codex ? {} : { historianBinding: binding }
   const writeAnnotations = { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
   if (codex) {
+    registerCodexTimeline(server, dataDirectory, getProject, metadata => Boolean(codexContext(metadata)))
     server.registerTool('bind_codex_turn', {
       description: 'Internal Codex lifecycle hook. Requires host hook metadata.',
       inputSchema: codexHookInput.shape,
