@@ -1,6 +1,6 @@
 # Historian release notes
 
-## 0.1.3 (unreleased)
+## 0.1.3
 
 - The portable `install-historian` script installs or upgrades either host. Upgrades preserve project activation and the existing shared archive.
 

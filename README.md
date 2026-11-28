@@ -85,7 +85,7 @@ Choose **Evidence** to see the source, author, time, and supporting records. You
 
 ### Codex desktop timeline
 
-With Historian 0.1.2 installed, start a fresh chat in a trusted project, trust Historian's turn-binding hook, and ask Codex to open the Historian timeline. The panel shows recent entries from the project's shared archive. Select a decision, choose **Open linked evidence** to see the source and its host session, then choose **Back to previous evidence** to return to the selected row. If you reopen a chat after its local connection ends, ask Codex to open the timeline again.
+With Historian 0.1.2 or later installed, start a fresh chat in a trusted project, trust Historian's turn-binding hook, and ask Codex to open the Historian timeline. The panel shows recent entries from the project's shared archive. Select a decision, choose **Open linked evidence** to see the source and its host session, then choose **Back to previous evidence** to return to the selected row. If you reopen a chat after its local connection ends, ask Codex to open the timeline again.
 
 ## Track process experiments
 
