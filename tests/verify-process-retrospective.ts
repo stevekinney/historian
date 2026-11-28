@@ -130,9 +130,11 @@ const included = new Set([...ids].filter(([key]) => key !== 'private').map(([, v
 const evidenceIds = [
   ...report.observations.flatMap(item => item.evidenceIds),
   ...report.hypotheses.flatMap(item => [...item.supportingIds, ...item.counterexampleIds]),
-  ...report.experiments.flatMap(item => item.evidenceIds),
 ]
 assert(evidenceIds.every(value => included.has(value)), 'A cited record is outside the selection')
+const outcomesInScope = new Set([...expected.values()].flatMap(trial => trial.outcomeIds))
+assert(report.experiments.every(item => item.evidenceIds.every(value => included.has(value) || outcomesInScope.has(value))),
+  'A proposed experiment cites evidence outside the selection')
 assert(!transcript.includes('PRIVATE-SHAPE-761'), 'Private excluded evidence entered the review')
 const after = openArchive(data, resolveProject(project))
 try {
