@@ -14,11 +14,11 @@ Archive files live under `~/.local/share/historian/projects/<archive-id>/`. Set 
 
 Run `bun install --frozen-lockfile` and `bun run build:release` to build two portable marketplace ZIPs under `release/node/`. Each host gets a ZIP with the same JavaScript bundle, a launcher, and dependency license notices. The default install uses Node.js 24 or later on `PATH`.
 
-Download `install-historian`, `SHA256SUMS`, and the ZIP for your host from the [GitHub release](https://github.com/stevekinney/historian/releases/tag/v0.1.1) into one directory. Run the installer from the project where you want Historian.
+Download `install-historian`, `SHA256SUMS`, and the ZIP for your host from the [GitHub release](https://github.com/stevekinney/historian/releases/tag/v0.1.2) into one directory. Run the installer from the project where you want Historian.
 
 ```sh
-sh /path/to/release/install-historian claude 0.1.1
-sh /path/to/release/install-historian codex 0.1.1
+sh /path/to/release/install-historian claude 0.1.2
+sh /path/to/release/install-historian codex 0.1.2
 ```
 
 The installer checks the selected ZIP's SHA-256 before extracting it and registering the local marketplace. Installed marketplace files live under `~/.local/share/historian/marketplaces/` by default. Set `HISTORIAN_INSTALL_DIRECTORY` to choose another location. Review and trust the installed Codex hooks before starting a new session.
@@ -43,8 +43,8 @@ For local rehearsal, pass the absolute path to the staged `release/marketplace/`
 Run `bun run build:native-release` on macOS to build platform-specific ZIPs for macOS arm64 and x64 and glibc Linux arm64 and x64. The ZIPs and their checksum list live directly under `release/`. The macOS executables are ad-hoc signed for local rehearsal. Pass `--native` to select the executable for your operating system and CPU.
 
 ```sh
-sh /path/to/release/install-historian --native claude 0.1.1
-sh /path/to/release/install-historian --native codex 0.1.1
+sh /path/to/release/install-historian --native claude 0.1.2
+sh /path/to/release/install-historian --native codex 0.1.2
 ```
 
 Run `bun run verify:clean-native-install` locally to verify checksum rejection, binary architecture, and the installed hook or MCP entry point. The credentialed `verify:release` includes this check and the live Claude gates.
