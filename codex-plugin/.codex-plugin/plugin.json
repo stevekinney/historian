@@ -1,0 +1,18 @@
+{
+  "name": "historian",
+  "version": "0.1.1",
+  "description": "Records redacted Codex project activity in the local Historian archive.",
+  "author": { "name": "Lost Gradient" },
+  "license": "MIT",
+  "keywords": ["project-history", "lifecycle-hooks", "local-first"],
+  "interface": {
+    "displayName": "Historian",
+    "shortDescription": "Local project history",
+    "longDescription": "Record selected Codex lifecycle events, notes, and screenshots in a local SQLite archive shared with Claude Code. Use the Historian command line to search, review, and export history.",
+    "developerName": "Lost Gradient",
+    "category": "Developer Tools",
+    "capabilities": ["Capture local project activity", "Record notes and screenshots", "Share an archive with Claude Code"]
+  },
+  "hooks": "./hooks.json",
+  "mcpServers": "./.mcp.json"
+}

@@ -1,0 +1,330 @@
+import { artifactInput, artifactSnapshot, portableText } from './artifact-snapshot.ts'
+import { replayArtifact, writeArtifact } from './artifact-renderer.ts'
+import { assertRecord, getHistory, historyFilters, historySelection, noteMetadata, readHistory, searchHistory, type HistoryFilters, type NoteMetadata } from './history-lookup.ts'
+import { advanceSynthesis, authorizeSynthesis, initializeSynthesis, synthesisCommand, synthesisSummary } from './synthesis.ts'
+import { createHash, randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import { ArchiveError, type ProjectIdentity } from './project-identity.ts'
+import { projectImage } from './project-image.ts'
+import { capturedReceiptSchema, captureSettings, projectExcerpt, type IncomingEvidence } from './capture-record.ts'
+import { openArchiveDatabase, readCaptureSettings, writeCapture } from './archive-storage.ts'
+import { cleanReview, experimentHistoryInput, initializeProcessReviews, listProcessExperiments, processLedger, type ProcessAction, type ProcessReviewInput } from './process-review.ts'
+
+export const operation = z.enum(['record_note', 'save_image', 'search_history', 'get_history', 'generate_artifact', 'record_process_review', 'list_process_experiments'])
+type Operation = z.infer<typeof operation>
+
+export const bindingInput = z.object({
+  projectRoot: z.string().min(1),
+  sessionId: z.string().min(1).max(128),
+  toolUseId: z.string().min(1).max(128),
+  agentId: z.string().max(128).optional(),
+  turnId: z.string().max(128).optional(),
+  recordingRequest: z.string().min(1).max(256).optional(),
+  operation,
+})
+type BindingInput = z.infer<typeof bindingInput>
+
+const attribution = z.object({
+  archiveId: z.string(),
+  projectRoot: z.string(),
+  worktreeRoot: z.string(),
+  branch: z.string().nullable(),
+  commit: z.string().nullable(),
+  sessionId: z.string(),
+  toolUseId: z.string(),
+  agentId: z.string().nullable(),
+  turnId: z.string().nullable(),
+  recordingRequest: z.string().min(1).max(256).optional(),
+  operation,
+})
+const receiptSchema = attribution.extend({
+  id: z.string(),
+  recordedAt: z.number(),
+  captureMode: z.literal('manual').optional(),
+  actor: z.enum(['user', 'model', 'agent']).optional(),
+  noteMetadata: noteMetadata.omit({ retryKey: true }).optional(),
+  image: z.object({
+    sha256: z.string(), originalSha256: z.string().optional(), mimeType: z.enum(['image/png', 'image/jpeg']), width: z.number(),
+    height: z.number(), byteCount: z.number(), caption: z.string().optional(),
+  }).optional(),
+})
+
+type Receipt = z.infer<typeof receiptSchema>
+type Binding = { context: string; expires_at: number; project_root: string; operation: Operation }
+type Observation = { result: string; note: string | null }
+const tokenLifetime = 5 * 60_000
+
+/** Opens one project's archive for explicit writes, history queries and local management. */
+export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
+  const database = openArchiveDatabase(dataDirectory, identity.archiveId)
+  try {
+    initializeSynthesis(database)
+    initializeProcessReviews(database)
+  } catch (error) {
+    database.close()
+    throw error
+  }
+
+  const paused = database.query<{ paused: number }, []>('SELECT paused FROM archive_state WHERE id = 1')
+  function requireActive() {
+    if (paused.get()?.paused) throw new ArchiveError('historian_archive_paused')
+  }
+  const findBinding = database.query<Binding, [string, string, Operation, number]>(
+    'SELECT * FROM bindings WHERE token = ? AND project_root = ? AND operation = ? AND expires_at > ?',
+  )
+
+  const settings = () => readCaptureSettings(database)
+
+  const findObservation = database.query<{ request_hash: string; result: string }, [string, string]>(
+    'SELECT request_hash, result FROM observations WHERE session_id = ? AND tool_use_id = ?',
+  )
+
+  return {
+    close: () => database.close(),
+    bind(context: BindingInput, now = Date.now()) {
+      const token = randomUUID()
+      database.transaction(() => {
+        if (context.operation === 'record_note' || context.operation === 'save_image' || context.operation === 'record_process_review') requireActive()
+        database.run('DELETE FROM bindings WHERE expires_at <= ?', [now])
+        const verified = attribution.parse({
+          ...context, ...identity, agentId: context.agentId ?? null, turnId: context.turnId ?? null,
+        })
+        database.run('INSERT INTO bindings VALUES (?, ?, ?, ?, ?)', [
+          token, identity.projectRoot, context.operation, now + tokenLifetime, JSON.stringify(verified),
+        ])
+      })
+      return token
+    },
+    record(tool: Operation, token: string | undefined, content: string, options: { now?: number; caption?: string; metadata?: NoteMetadata; mimeType?: 'image/png' | 'image/jpeg'; actor?: 'user'; captureMode?: 'manual' } = {}): Receipt {
+      const now = options.now ?? Date.now()
+      const parameters = [token ?? '', identity.projectRoot, tool, now] as const
+      requireActive()
+      const preview = findBinding.get(...parameters)
+      if (!preview) throw new ArchiveError('historian_context_unavailable')
+      const source = attribution.parse(JSON.parse(preview.context))
+      const metadata = noteMetadata.parse(options.metadata ?? {})
+      const { retryKey, ...details } = metadata
+      const findRetry = database.query<{ request_hash: string; result: string }, [string, string]>(
+        'SELECT keys.request_hash, observations.result FROM operation_receipts AS keys JOIN observations ON observations.id = keys.observation_id WHERE keys.operation = ? AND keys.retry_key = ?',
+      )
+      const previousObservation = findObservation.get(source.sessionId, source.toolUseId) ??
+        (retryKey ? findRetry.get(tool, retryKey) : null)
+      const image = tool === 'save_image' && !previousObservation ? projectImage(identity.projectRoot, content, options.mimeType) : undefined
+      const requestHash = createHash('sha256')
+        .update(JSON.stringify([identity.projectRoot, tool, content, options.caption, details, options.mimeType,
+          ...(options.actor ? [options.actor] : []), ...(options.captureMode ? [options.captureMode] : [])]))
+        .digest('hex')
+      return database.transaction(() => {
+        requireActive()
+        const binding = findBinding.get(...parameters)
+        if (!binding) throw new ArchiveError('historian_context_unavailable')
+        const context = attribution.parse(JSON.parse(binding.context))
+        const previous = findObservation.get(context.sessionId, context.toolUseId) ??
+          (retryKey ? findRetry.get(tool, retryKey) : null)
+        if (previous && previous.request_hash !== requestHash) throw new ArchiveError('historian_source_conflict')
+        database.run('DELETE FROM bindings WHERE token = ?', [token ?? ''])
+        if (previous) return receiptSchema.parse(JSON.parse(previous.result))
+
+        if ((details.kind === 'correction') !== Boolean(details.amends)) throw new ArchiveError('historian_invalid_correction')
+        for (const id of [...details.evidenceIds ?? [], ...[details.amends, details.anchor].filter(id => id !== undefined)]) {
+          assertRecord(database, id)
+        }
+        if (tool === 'save_image' && !image) throw new ArchiveError('historian_context_unavailable')
+        const { excludedPaths } = settings()
+        const receipt: Receipt = {
+          ...context, id: randomUUID(), recordedAt: now, actor: options.actor ?? (context.agentId ? 'agent' : 'model'),
+          ...(options.captureMode ? { captureMode: options.captureMode } : {}),
+          ...(Object.keys(details).length ? { noteMetadata: { ...details, rationale: details.rationale ? projectExcerpt(details.rationale, excludedPaths) : undefined } } : {}),
+          ...(image ? { image: { ...image.metadata, caption: options.caption ? projectExcerpt(options.caption, excludedPaths, 512) : undefined } } : {}),
+        }
+        if (image) database.run('INSERT OR IGNORE INTO images VALUES (?, ?)', [image.metadata.sha256, image.bytes])
+        database.run('INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [
+          receipt.id, context.sessionId, context.toolUseId, requestHash, now, JSON.stringify(receipt),
+          image ? null : projectExcerpt(content, excludedPaths), image?.metadata.sha256 ?? null,
+        ])
+        if (retryKey) database.run('INSERT INTO operation_receipts VALUES (?, ?, ?, ?)', [tool, retryKey, requestHash, receipt.id])
+        if (!options.captureMode) database.run('INSERT INTO synthesis_jobs (observation_id) VALUES (?)', [receipt.id])
+        return receipt
+      })
+    },
+    capture: (events: IncomingEvidence[], dropped = 0, now = Date.now()) => writeCapture(database, identity, events, dropped, now),
+    read(tool: 'search_history' | 'get_history' | 'list_process_experiments', token: string | undefined, input: unknown) {
+      return database.transaction(() => {
+        const binding = findBinding.get(token ?? '', identity.projectRoot, tool, Date.now())
+        if (!binding) throw new ArchiveError('historian_context_unavailable')
+        database.run('DELETE FROM bindings WHERE token = ?', [token ?? ''])
+        if (tool === 'search_history') return searchHistory(database, historyFilters.parse(input))
+        if (tool === 'list_process_experiments') return listProcessExperiments(database, experimentHistoryInput.parse(input))
+        const selection = historySelection.parse(input)
+        const history = readHistory(database, selection.id, selection.evidenceDepth, selection.scope)
+        if (!selection.includeImage || history.kind !== 'image' || 'members' in history) return history
+        const media = receiptSchema.parse(history.detail).image
+        if (!media) throw new ArchiveError('historian_attachment_unavailable')
+        const blob = database.query<{ bytes: Uint8Array }, [string]>('SELECT bytes FROM images WHERE sha256 = ?').get(media.sha256)
+        if (!blob || createHash('sha256').update(blob.bytes).digest('hex') !== media.sha256) {
+          throw new ArchiveError('historian_attachment_unavailable')
+        }
+        return { ...history, imageContent: { type: 'image' as const, mimeType: media.mimeType, data: Buffer.from(blob.bytes).toString('base64') } }
+      })
+    },
+    recordProcessReview(token: string | undefined, input: ProcessReviewInput) {
+      return database.transaction(() => {
+        requireActive()
+        const binding = findBinding.get(token ?? '', identity.projectRoot, 'record_process_review', Date.now())
+        if (!binding) throw new ArchiveError('historian_context_unavailable')
+        const { sessionId, toolUseId } = attribution.parse(JSON.parse(binding.context))
+        const hash = createHash('sha256').update(JSON.stringify(input)).digest('hex')
+        const previous = database.query<{ id: string; request_hash: string }, [string, string]>(
+          'SELECT id, request_hash FROM process_reviews WHERE session_id = ? AND tool_use_id = ?',
+        ).get(sessionId, toolUseId)
+        if (previous && previous.request_hash !== hash) throw new ArchiveError('historian_source_conflict')
+        database.run('DELETE FROM bindings WHERE token = ?', [token ?? ''])
+        if (previous) return { id: previous.id }
+        const review = cleanReview(database, input, settings().excludedPaths)
+        const id = randomUUID()
+        database.run('INSERT INTO process_reviews VALUES (?, ?, ?, ?, ?, ?)', [id, sessionId, toolUseId, Date.now(), JSON.stringify(review), hash])
+        return { id }
+      })
+    },
+    pane(filters: HistoryFilters, decisionsOnly: boolean, recordId?: string, process?: ProcessAction) {
+      if (process?.action === 'experiment' || process?.action === 'outcome') {
+        return database.transaction(() => {
+          requireActive()
+          return processLedger(database, process, settings().excludedPaths)
+        })
+      }
+      return database.transaction(() => {
+        const { archiveId, paused, lost, pending, lastWrite, observations } = this.status()
+        const coverage = { paused, lost: lost ?? 0, pending: pending ?? 0, lastWrite: lastWrite ?? null, observations: observations ?? 0 }
+        if (process) return { archiveId, coverage, ...processLedger(database, process, settings().excludedPaths) }
+        if (recordId) {
+          const { id, text, effectiveText, provenance, evidence, revisions, relationships, attachments, scopeOmitted } =
+            getHistory(database, recordId, 7, filters)
+          const references = new Map<string, string>()
+          for (const source of evidence) if (source.text !== undefined) references.set(source.id, portableText(source.text).slice(0, 160))
+          for (const revision of revisions.slice(-5)) references.set(revision.receipt.id, 'Correction · ' + portableText(revision.text).slice(0, 130))
+          for (const relationship of relationships.slice(0, 5)) {
+            references.set(relationship.from === id ? relationship.to : relationship.from, 'Related decision · ' + relationship.type)
+          }
+          for (const attachment of attachments.slice(0, 5)) references.set(attachment.id, 'Attachment · ' + portableText(attachment.image?.caption ?? 'Archived image').slice(0, 130))
+          return { archiveId, coverage, record: {
+            id, text: portableText(text), effectiveText: portableText(effectiveText), provenance, scopeOmitted,
+            references: [...references].map(([id, label]) => ({ id, label })),
+          } }
+        }
+        const { data, nextOffset } = artifactSnapshot(database, artifactInput.parse(filters), {
+          offset: filters.offset, decisionsOnly,
+        })
+        const episodes = new Map(data.episodes.flatMap(episode => episode.members.map(id => [id, episode.id] as const)))
+        const sources = new Map(data.evidence.map(source => [source.id, source.provenance]))
+        return { archiveId, coverage, nextOffset, entries: data.entries.map(entry => ({
+          id: entry.id, kind: entry.kind, text: entry.text.slice(0, 200), at: entry.at,
+          topic: entry.topic, status: entry.status, reason: entry.reason?.slice(0, 160),
+          session: entry.session, worktree: entry.worktree, agent: sources.get(entry.id)?.agent,
+          episode: episodes.get(entry.id), revised: entry.revisions.length > 0,
+        })) }
+      }, 'DEFERRED')
+    },
+    artifact(token: string | undefined, input: unknown) {
+      const selection = artifactInput.parse(input)
+      const snapshot = database.transaction(() => {
+        if (!findBinding.get(token ?? '', identity.projectRoot, 'generate_artifact', Date.now())) {
+          throw new ArchiveError('historian_context_unavailable')
+        }
+        database.run('DELETE FROM bindings WHERE token = ?', [token ?? ''])
+        return selection.snapshot ? null : artifactSnapshot(database, selection)
+      })
+      if (!snapshot && selection.snapshot) return replayArtifact(identity.projectRoot, identity.archiveId, selection.snapshot)
+      if (!snapshot) throw new ArchiveError('historian_snapshot_unavailable')
+      if (selection.preview) return {
+        count: snapshot.data.entries.length,
+        records: snapshot.data.entries.map(entry => ({ id: entry.id, topic: entry.topic, excerpt: entry.text.slice(0, 160) })),
+        images: snapshot.files.length, omissions: snapshot.data.omissions,
+      }
+      return writeArtifact(identity.projectRoot, identity.archiveId, snapshot)
+    },
+    history() {
+      return database.query<Observation, []>(
+        'SELECT result, note FROM observations ORDER BY recorded_at, rowid',
+      ).all().map(row => ({
+        receipt: z.union([receiptSchema, capturedReceiptSchema]).parse(JSON.parse(row.result)), note: row.note,
+      }))
+    },
+    synthesize(input: unknown, now = Date.now()) {
+      return advanceSynthesis(database, synthesisCommand.parse(input), settings, now)
+    },
+    authorizeSynthesis(input: unknown, now = Date.now()) {
+      const requests = z.number().int().min(0).max(1000).safeParse(input)
+      if (!requests.success) throw new ArchiveError('historian_invalid_request_count')
+      database.transaction(() => authorizeSynthesis(database, requests.data, now))
+    },
+    decisions() {
+      return database.query<{ result: string; observation_id: string; model: string; recipe: string; usage: string | null; source: string | null }, []>(
+        `SELECT result, synthesis_result.observation_id, model, recipe, usage,
+          CASE WHEN synthesis_result_source.observation_id IS NOT NULL THEN json_object(
+            'ids', json(evidence_ids), 'firstObservedAt', first_observed_at, 'lastObservedAt', last_observed_at
+          ) END AS source FROM synthesis_result
+          LEFT JOIN synthesis_usage ON synthesis_usage.observation_id = synthesis_result.observation_id
+          LEFT JOIN synthesis_result_source ON synthesis_result_source.observation_id = synthesis_result.observation_id
+          ORDER BY recorded_at, synthesis_result.rowid`,
+      ).all().map(row => ({
+        ...row, result: JSON.parse(row.result), usage: row.usage ? JSON.parse(row.usage) : null,
+        source: row.source ? JSON.parse(row.source) : null,
+      }))
+    },
+    captureSessions() {
+      return database.query<{ session: string; mode: string; kinds: string }, []>(`
+          SELECT session_id AS session, coalesce(json_extract(result, '$.captureMode'), 'mod') AS mode,
+            group_concat(DISTINCT json_extract(result, '$.kind')) AS kinds
+          FROM observations WHERE json_extract(result, '$.source') = 'capture'
+          GROUP BY session_id, mode ORDER BY max(recorded_at) DESC LIMIT 20
+        `).all().map(row => ({ ...row, kinds: row.kinds.split(',').sort() }))
+    },
+    status() {
+      return {
+        ...identity,
+        paused: Boolean(paused.get()?.paused),
+        capture: settings(),
+        synthesis: synthesisSummary(database, settings().automaticRequestsPerDay),
+        ...database.query<{ lost: number; lastFailureAt: number | null }, []>(
+          'SELECT lost, last_failure_at AS lastFailureAt FROM capture_health WHERE id = 1',
+        ).get(),
+        ...database.query<{ lastWrite: number | null; observations: number; pending: number }, []>(
+          `SELECT max(recorded_at) AS lastWrite, count(*) AS observations,
+            (SELECT count(*) FROM synthesis_jobs WHERE status = 'pending') AS pending FROM observations`,
+        ).get(),
+      }
+    },
+    configure(input: unknown) {
+      const policy = captureSettings.safeParse(input)
+      if (!policy.success) throw new ArchiveError('historian_invalid_capture_settings')
+      database.transaction(() => {
+        const updated = captureSettings.parse({ ...settings(), ...policy.data })
+        database.run('UPDATE capture_settings SET value = ? WHERE id = 1', [JSON.stringify(updated)])
+      })
+    },
+    setPaused(value: boolean) {
+      database.transaction(() => {
+        database.run('UPDATE archive_state SET paused = ? WHERE id = 1', [value ? 1 : 0])
+        if (value) {
+          database.run('DELETE FROM bindings')
+          database.run("UPDATE synthesis_attempt SET state = 'uncertain', finished_at = ? WHERE state = 'reserved'", [Date.now()])
+          database.run('DELETE FROM synthesis_lease')
+        }
+      })
+    },
+    purge(confirmation: string | undefined) {
+      if (confirmation !== identity.archiveId) throw new ArchiveError('historian_purge_confirmation_required')
+      database.transaction(() => {
+        database.run('UPDATE archive_state SET paused = 1 WHERE id = 1')
+        database.run('DELETE FROM bindings')
+        database.run('DELETE FROM process_reviews')
+        database.run('DELETE FROM observations')
+        database.run('DELETE FROM images')
+        database.run('UPDATE synthesis_owner_budget SET remaining = 0')
+        database.run('UPDATE capture_health SET lost = 0, last_failure_at = NULL WHERE id = 1')
+      })
+      database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    },
+  }
+}

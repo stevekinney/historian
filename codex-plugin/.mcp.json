@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "historian": {
+      "command": "./dist/historian",
+      "cwd": ".",
+      "args": ["serve", "codex"],
+      "env_vars": ["HISTORIAN_DATA_DIRECTORY"]
+    }
+  }
+}

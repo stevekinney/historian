@@ -1,0 +1,65 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec \"$PLUGIN_ROOT/dist/historian\" capture hook codex"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec \"$PLUGIN_ROOT/dist/historian\" capture hook codex"
+          },
+          {
+            "type": "mcp_tool",
+            "server": "historian",
+            "tool": "bind_codex_turn",
+            "input": {
+              "cwd": "${cwd}",
+              "session_id": "${session_id}",
+              "turn_id": "${turn_id}"
+            }
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(Bash|apply_patch)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec \"$PLUGIN_ROOT/dist/historian\" capture hook codex"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec \"$PLUGIN_ROOT/dist/historian\" capture hook codex"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec \"$PLUGIN_ROOT/dist/historian\" capture hook codex"
+          }
+        ]
+      }
+    ]
+  }
+}

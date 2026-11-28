@@ -1,0 +1,13 @@
+# Historian release notes
+
+## 0.1.1
+
+Historian keeps a local record of how a project took shape. Use the history to revisit decisions and their evidence, then turn recurring friction into a process experiment with a measurable outcome.
+
+- Claude Code can record notes and screenshots through MCP and browse narrative, decisions, timeline, and process reviews in `/historian:open`.
+- Codex records selected lifecycle activity, notes, and screenshots in the same archive. The local CLI can search, read, and export histories captured by either host.
+- Git linked worktrees share a history. Independent clones get separate archives.
+- Node.js 24 or later is the default runtime. The checksum-verifying release installer accepts `--native` for platform-specific packages.
+- Lost Gradient is the publisher. Historian is distributed under the MIT license.
+
+The Node package format was tested on macOS arm64 and Linux arm64 with Claude Code 2.1.331 and Codex 0.171.0. See the [installation guide](./README.md) for host setup and the [privacy notes](./PRIVACY.md) for capture, model calls, and archives.

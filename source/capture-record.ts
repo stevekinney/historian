@@ -1,0 +1,102 @@
+import { z } from 'zod'
+import { evidencePath, excerpt, maximumCaptureBatch, maximumExcerptBytes } from '../plugin/hooks/capture-policy.ts'
+
+const identifier = z.string().min(1).max(256)
+const count = z.number().int().nonnegative()
+const context = z.object({ projectRoot: z.string().min(1).max(4096), sessionId: identifier })
+export const captureMode = z.enum(['mod', 'classic', 'codex', 'manual'])
+
+export const captureKind = z.enum([
+  'session.start', 'session.end', 'session.compact', 'session.stop',
+  'turn.start', 'turn.complete', 'session.append', 'tool.call', 'agent.spawn',
+])
+const act = z.enum(['user', 'model', 'agent', 'tool', 'host', 'unknown'])
+const usage = z.object({ input: count, output: count, cacheRead: count, cacheWrite: count })
+const outcomes = z.enum([
+  'missing_start', 'startup', 'resume', 'clear', 'compact', 'logout', 'prompt_input_exit', 'other',
+  'manual', 'auto', 'plugin', 'precompute', 'compacted', 'skipped', 'observed', 'interrupted',
+  'completed', 'aborted', 'error', 'refused', 'success', 'unknown', 'denied', 'spawned',
+])
+const tool = z.enum(['Edit', 'Write', 'NotebookEdit', 'test', 'build', 'git'])
+
+export const incomingEvidence = context.extend({
+  kind: captureKind,
+  sourceId: identifier,
+  turnId: identifier.optional(),
+  agentId: identifier.optional(),
+  actor: act,
+  observedAt: count,
+  sequence: count,
+  captureMode: captureMode.optional(),
+  text: z.string().max(8192).optional(),
+  tool: tool.optional(),
+  path: z.string().max(512).optional(),
+  outcome: outcomes.optional(),
+  exitCode: z.int32().optional(),
+  durationMs: z.number().finite().nonnegative().optional(),
+  relatedAgentId: identifier.optional(),
+  usage: usage.optional(),
+}).transform(event => ({
+  ...event,
+  text: event.text && excerpt(event.text) || undefined,
+  path: event.path && evidencePath(event.projectRoot, event.path) || undefined,
+}))
+
+export const captureBatch = z.object({
+  events: z.array(incomingEvidence).max(maximumCaptureBatch),
+  gaps: z.array(context.extend({ dropped: count.positive() })).max(maximumCaptureBatch).optional(),
+})
+
+export type IncomingEvidence = z.infer<typeof incomingEvidence>
+
+// Both model input and history lookup quote the same text for structured observations.
+export const observationText = `
+  coalesce(note, json_extract(result, '$.text'),
+    CASE WHEN json_extract(result, '$.kind') = 'tool.call'
+      THEN json_extract(result, '$.tool') || ' · ' || coalesce(json_extract(result, '$.outcome'), 'unknown') ||
+        coalesce(' (' || json_extract(result, '$.path') || ')', '')
+    END)
+`
+
+const databaseEvidence = z.object({
+  kind: captureKind, sourceId: identifier, actor: act, observedAt: count, sequence: count,
+  text: z.string().optional(), tool: tool.optional(), path: z.string().optional(),
+  outcome: outcomes.optional(), durationMs: z.number().optional(), relatedAgentId: identifier.optional(),
+  exitCode: z.int32().optional(),
+  usage: usage.optional(),
+  captureMode: captureMode.optional(),
+})
+
+export const capturedReceiptSchema = databaseEvidence.extend({
+  id: identifier,
+  archiveId: identifier,
+  projectRoot: z.string(),
+  worktreeRoot: z.string(),
+  branch: z.string().nullable(),
+  commit: z.string().nullable(),
+  sessionId: identifier,
+  turnId: identifier.nullable(),
+  agentId: identifier.nullable(),
+  recordedAt: count,
+  redactionVersion: z.literal(1),
+  source: z.literal('capture'),
+})
+
+
+export const captureSettings = z.strictObject({
+  excerptBytes: z.number().int().min(0).max(maximumExcerptBytes).optional(),
+  excludedPaths: z.array(z.string().max(256).refine(path => evidencePath('/', path) === path)).max(32).optional(),
+  automaticRequestsPerDay: z.number().int().min(0).max(1000).optional(),
+})
+
+export const defaultCaptureSettings = { excerptBytes: maximumExcerptBytes, excludedPaths: [] as string[], automaticRequestsPerDay: 20 }
+
+/** Applies archive-local exclusions before storage or a model request. */
+export function projectExcerpt(value: string, excludedPaths: readonly string[], limit?: number) {
+  if (excludedPaths.length) {
+    const replacement = '[excluded path]'
+    const pattern = [replacement, ...excludedPaths].map(path => RegExp.escape(path)).join('|')
+    value = value.replace(new RegExp(pattern, 'g'), replacement)
+  }
+  return excerpt(value, limit)
+}

@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+if ! command -v node >/dev/null 2>&1; then
+  printf '%s\n' 'The Historian Node plugin requires Node.js 24 or later on PATH.' >&2
+  exit 1
+fi
+
+case "$0" in
+  */*) directory=${0%/*} ;;
+  *) directory=. ;;
+esac
+exec node "$directory/historian.mjs" "$@"

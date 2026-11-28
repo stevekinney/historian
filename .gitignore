@@ -1,0 +1,6 @@
+node_modules/
+plugin/dist/
+plugin/.claude-plugin/types/
+codex-plugin/dist/
+release/
+plugin/.historian-build-*/

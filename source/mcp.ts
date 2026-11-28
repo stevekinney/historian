@@ -1,0 +1,171 @@
+import { realpathSync } from 'node:fs'
+import { isAbsolute } from 'node:path'
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
+import { z } from 'zod'
+import manifest from '../plugin/.claude-plugin/plugin.json' with { type: 'json' }
+import { openArchive, operation } from './archive.ts'
+import { artifactInput } from './artifact-snapshot.ts'
+import { historyFilters, historySelection, noteMetadata } from './history-lookup.ts'
+import { experimentHistoryInput, processReviewInput } from './process-review.ts'
+import { imageByteLimit } from './project-image.ts'
+import { ArchiveError, resolveProject } from './project-identity.ts'
+
+const identifier = z.string().min(1).max(128).regex(/^\S+$/)
+const codexHookInput = z.object({ cwd: z.string().min(1).max(4096), session_id: identifier, turn_id: identifier })
+const codexHookMetadata = z.object({
+  threadId: identifier,
+  'x-codex-turn-metadata': z.never().optional(),
+})
+const codexModelMetadata = z.object({
+  callId: identifier,
+  threadId: identifier.optional(),
+  'x-codex-turn-metadata': z.object({
+    session_id: identifier, thread_id: identifier, turn_id: identifier, cwd: z.string().optional(),
+  }),
+})
+
+function toolError(code: string) {
+  return { content: [{ type: 'text' as const, text: code }], structuredContent: { code }, isError: true }
+}
+
+/** Starts the local tool server with the selected host's attribution contract. */
+export async function serveHistorian(dataDirectory: string, codex: boolean) {
+  const claudeProjectDirectory = codex ? undefined : z.string().min(1).parse(process.env.CLAUDE_PROJECT_DIR)
+  let projectIdentity = claudeProjectDirectory ? resolveProject(claudeProjectDirectory) : undefined
+  let boundTurn: { threadId: string; turnId: string } | undefined
+
+  function codexContext(metadata: unknown) {
+    const parsed = codexModelMetadata.safeParse(metadata).data
+    if (!parsed || !boundTurn) return
+    const { session_id, thread_id, turn_id, cwd } = parsed['x-codex-turn-metadata']
+    if (session_id !== thread_id || thread_id !== boundTurn.threadId || turn_id !== boundTurn.turnId ||
+        (parsed.threadId && parsed.threadId !== thread_id)) return
+    if (cwd !== undefined) {
+      try {
+        if (!isAbsolute(cwd) || realpathSync(cwd) !== projectIdentity?.projectRoot) return
+      } catch {
+        return
+      }
+    }
+    return { sessionId: 'codex:' + thread_id, turnId: turn_id, toolUseId: parsed.callId }
+  }
+
+  const server = new McpServer({ name: manifest.name, version: manifest.version })
+
+  function invoke(tool: z.infer<typeof operation>, binding: string | undefined, input: (archive: ReturnType<typeof openArchive>, token: string) => Record<string, unknown>, metadata?: unknown) {
+    try {
+      const context = codex ? codexContext(metadata) : undefined
+      if (!projectIdentity || (codex ? !context : !binding)) throw new ArchiveError('historian_context_unavailable')
+      const current = resolveProject(claudeProjectDirectory ?? projectIdentity.projectRoot)
+      if (current.archiveId !== projectIdentity.archiveId || current.projectRoot !== projectIdentity.projectRoot ||
+          current.worktreeRoot !== projectIdentity.worktreeRoot) {
+        throw new ArchiveError('historian_context_unavailable')
+      }
+      const archive = openArchive(dataDirectory, current)
+      try {
+        const token = context ? archive.bind({ ...context, projectRoot: current.projectRoot, operation: tool }) : binding
+        if (!token) throw new ArchiveError('historian_context_unavailable')
+        const { imageContent, ...receipt } = input(archive, token)
+        const media = z.object({ type: z.literal('image'), mimeType: z.string(), data: z.string() }).safeParse(imageContent)
+        return { content: [{ type: 'text' as const, text: JSON.stringify(receipt) }, ...(media.success ? [media.data] : [])], structuredContent: receipt }
+      } finally {
+        archive.close()
+      }
+    } catch (error) {
+      const code = error instanceof ArchiveError ? error.message :
+        tool === 'save_image' ? 'historian_image_or_storage_error' : 'historian_storage_error'
+      return toolError(code)
+    }
+  }
+
+  const binding = z.string().uuid().optional().describe('Injected by the Historian Mod')
+  const writeBinding = codex ? {} : { historianBinding: binding }
+  const writeAnnotations = { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
+  if (codex) {
+    server.registerTool('bind_codex_turn', {
+      description: 'Internal Codex lifecycle hook. Requires host hook metadata.',
+      inputSchema: codexHookInput.shape,
+    }, ({ cwd, session_id, turn_id }, extra) => {
+      const metadata = codexHookMetadata.safeParse(extra._meta).data
+      if (!metadata || metadata.threadId !== session_id || (boundTurn && boundTurn.threadId !== session_id)) {
+        return toolError('historian_context_unavailable')
+      }
+      try {
+        if (!isAbsolute(cwd)) return toolError('historian_context_unavailable')
+        const projectDirectory = realpathSync(cwd)
+        if (projectIdentity && projectDirectory !== projectIdentity.projectRoot) return toolError('historian_context_unavailable')
+        const identity = resolveProject(projectDirectory)
+        if (projectIdentity && (projectIdentity.archiveId !== identity.archiveId || projectIdentity.worktreeRoot !== identity.worktreeRoot)) {
+          return toolError('historian_context_unavailable')
+        }
+        projectIdentity = identity
+        boundTurn = { threadId: session_id, turnId: turn_id }
+        return { content: [{ type: 'text' as const, text: '{}' }] }
+      } catch {
+        return toolError('historian_context_unavailable')
+      }
+    })
+  } else {
+    server.registerTool('record_process_review', {
+      description: 'Save a cited process retrospective so the owner can browse it and track experiments in Historian. Call only when the user asks to save the review. Proposal finding indexes start at zero.',
+      inputSchema: { ...processReviewInput.shape, historianBinding: binding },
+    }, ({ historianBinding, ...review }) => invoke('record_process_review', historianBinding,
+      archive => archive.recordProcessReview(historianBinding, processReviewInput.parse(review))))
+  }
+  server.registerTool('record_note', {
+    description: 'Record a short project history note and return its host attribution.',
+    annotations: writeAnnotations,
+    inputSchema: z.object({
+      text: z.string().trim().min(1).max(2048), ...writeBinding,
+      ...noteMetadata.pick({ kind: true, rationale: true, evidenceIds: true, amends: true, retryKey: true }).shape,
+    }),
+  }, ({ text, ...arguments_ }, extra) => {
+    const { historianBinding, ...metadata } = { historianBinding: undefined, ...arguments_ }
+    return invoke('record_note', typeof historianBinding === 'string' ? historianBinding : undefined,
+      (archive, token) => archive.record('record_note', token, text, { metadata }), extra._meta)
+  })
+  server.registerTool('save_image', {
+    description: 'Archive an existing project-relative PNG or JPEG, or supply base64 image bytes and return its receipt.',
+    annotations: writeAnnotations,
+    inputSchema: z.object({
+      path: z.string().min(1).max(1024).optional(),
+      data: z.string().min(4).max(Math.ceil(imageByteLimit / 3) * 4).optional(),
+      mimeType: z.enum(['image/png', 'image/jpeg']).optional(), caption: z.string().trim().min(1).max(512).optional(), ...writeBinding,
+      ...noteMetadata.pick({ anchor: true, sourceKind: true, retryKey: true }).shape,
+    }),
+  }, ({ path, data, mimeType, caption, ...arguments_ }, extra) => {
+    const { historianBinding, ...metadata } = { historianBinding: undefined, ...arguments_ }
+    return invoke('save_image', typeof historianBinding === 'string' ? historianBinding : undefined,
+      (archive, token) => {
+        if (Boolean(path) === Boolean(data) || Boolean(data) !== Boolean(mimeType)) throw new ArchiveError('historian_invalid_image_input')
+        return archive.record('save_image', token, path ?? data ?? '', { caption, metadata, mimeType })
+      }, extra._meta)
+  })
+  if (!codex) {
+    server.registerTool('search_history', {
+      description: 'Find project notes, captures, images and cited claims. Dates are epoch milliseconds.',
+      annotations: { readOnlyHint: true },
+      inputSchema: { ...historyFilters.shape, historianBinding: binding },
+    }, ({ historianBinding, ...filters }) => invoke('search_history', historianBinding,
+      archive => archive.read('search_history', historianBinding, filters)))
+    server.registerTool('get_history', {
+      description: 'Read a project history record or episode with revisions, attachments and bounded supporting evidence. Pass the same time, session or worktree bounds as scope. Prefix a claim ID with episode: to read its episode.',
+      annotations: { readOnlyHint: true },
+      inputSchema: { ...historySelection.shape, historianBinding: binding },
+    }, ({ historianBinding, ...selection }) => invoke('get_history', historianBinding,
+      archive => archive.read('get_history', historianBinding, selection)))
+    server.registerTool('generate_artifact', {
+      description: 'Preview or publish an offline history bundle. Set includeImages explicitly and use snapshot to replay a frozen export.',
+      inputSchema: { ...artifactInput.shape, historianBinding: binding },
+    }, ({ historianBinding, ...selection }) => invoke('generate_artifact', historianBinding,
+      archive => archive.artifact(historianBinding, selection)))
+    server.registerTool('list_process_experiments', {
+      description: 'Read saved process experiments, their original success measures, and dated outcome IDs for the current project. Date bounds apply to outcomes, and experiments started before the window carry forward. Topic, session, and worktree match the original review scope.',
+      annotations: { readOnlyHint: true },
+      inputSchema: { ...experimentHistoryInput.shape, historianBinding: binding },
+    }, ({ historianBinding, ...scope }) => invoke('list_process_experiments', historianBinding,
+      archive => archive.read('list_process_experiments', historianBinding, scope)))
+  }
+  await server.connect(new StdioServerTransport())
+}

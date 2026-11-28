@@ -1,0 +1,108 @@
+import { randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { z } from 'zod'
+import { bindingInput, openArchive } from './archive.ts'
+import { historyFilters, noteMetadata, recordReference } from './history-lookup.ts'
+import { readEnvelope } from './read-envelope.ts'
+import { processAction } from './process-review.ts'
+import { ArchiveError, resolveProject } from './project-identity.ts'
+import { captureEnabled } from './fallback-capture.ts'
+import { localCommand } from './local.ts'
+
+process.umask(0o077)
+const dataDirectory = process.env.HISTORIAN_DATA_DIRECTORY ?? join(homedir(), '.local', 'share', 'historian')
+
+if (process.argv[2] === 'runtime') {
+  console.log(JSON.stringify({ platform: process.platform, architecture: process.arch }))
+} else if (process.argv[2] === 'capture') {
+  const { runCapture } = await import('./capture-writer.ts')
+  await runCapture(process.argv.slice(3))
+} else if (process.argv[2] === 'bind') {
+  if (!captureEnabled('mod')) process.exit(1)
+  const context = bindingInput.parse(await readEnvelope(16_384))
+  const archive = openArchive(dataDirectory, resolveProject(context.projectRoot))
+  try {
+    console.log(archive.bind(context))
+  } finally {
+    archive.close()
+  }
+} else if (process.argv[2] === 'synthesize') {
+  if (!captureEnabled('mod')) {
+    console.log(JSON.stringify({ state: 'idle' }))
+    process.exit(0)
+  }
+  try {
+    const input = z.object({ projectRoot: z.string(), command: z.unknown() }).parse(await readEnvelope(524_288))
+    const archive = openArchive(dataDirectory, resolveProject(input.projectRoot))
+    try {
+      console.log(JSON.stringify(archive.synthesize(input.command)))
+    } finally {
+      archive.close()
+    }
+  } catch {
+    console.error('historian_synthesis_worker_failed')
+    process.exitCode = 1
+  }
+} else if (process.argv[2] === 'pane') {
+  try {
+    const input = z.object({
+      projectRoot: z.string().min(1), filters: historyFilters, decisionsOnly: z.boolean(),
+      recordId: recordReference.optional(), archiveId: z.string().optional(), process: processAction.optional(),
+    }).parse(await readEnvelope(16_384))
+    const identity = resolveProject(input.projectRoot)
+    if (input.archiveId && input.archiveId !== identity.archiveId ||
+        ((input.process?.action === 'experiment' || input.process?.action === 'outcome') && !input.archiveId)) {
+      throw new ArchiveError('historian_context_unavailable')
+    }
+    const archive = openArchive(dataDirectory, identity)
+    try {
+      console.log(JSON.stringify(archive.pane({ ...input.filters, limit: Math.min(input.filters.limit, 5) },
+        input.decisionsOnly, input.recordId, input.process)))
+    } finally {
+      archive.close()
+    }
+  } catch {
+    console.error('historian_pane_read_failed')
+    process.exitCode = 1
+  }
+} else if (process.argv[2] === 'serve') {
+  const { serveHistorian } = await import('./mcp.ts')
+  await serveHistorian(dataDirectory, process.argv[3] === 'codex')
+} else if (process.argv[2] === 'local') {
+  try {
+    console.log(JSON.stringify(await localCommand(dataDirectory, process.argv.slice(3)), null, 2))
+  } catch (error) {
+    console.error(error instanceof ArchiveError ? error.message : 'historian_local_command_failed')
+    process.exitCode = 1
+  }
+} else if (process.argv[2] === 'manage') {
+  const [command, confirmation] = process.argv.slice(3)
+  if (command !== 'status' && command !== 'history' && command !== 'decisions' && command !== 'pause' && command !== 'resume' && command !== 'purge' && command !== 'configure' && command !== 'correct' && command !== 'authorize-synthesis') {
+    throw new Error('Expected status, history, decisions, pause, resume, configure <json>, correct <record-id>, authorize-synthesis <requests>, or purge <archive-id>')
+  }
+  const archive = openArchive(dataDirectory, resolveProject(process.cwd()))
+  try {
+    if (command === 'pause' || command === 'resume') archive.setPaused(command === 'pause')
+    if (command === 'purge') archive.purge(confirmation)
+    if (command === 'configure') archive.configure(JSON.parse(confirmation ?? '{}'))
+    if (command === 'authorize-synthesis') archive.authorizeSynthesis(confirmDecimalRequests(confirmation))
+    if (command === 'correct') {
+      const target = recordReference.safeParse(confirmation)
+      const correction = z.object({ text: z.string().trim().min(1).max(2048), rationale: noteMetadata.shape.rationale, evidenceIds: noteMetadata.shape.evidenceIds })
+      const entry = correction.safeParse(await readEnvelope(16_384).catch(() => undefined))
+      if (!target.success || !entry.success) throw new ArchiveError('historian_invalid_correction')
+      const { text, ...metadata } = entry.data
+      const binding = archive.bind({ projectRoot: process.cwd(), sessionId: 'local-owner', toolUseId: randomUUID(), operation: 'record_note' })
+      console.log(JSON.stringify(archive.record('record_note', binding, text, { actor: 'user', metadata: { ...metadata, kind: 'correction', amends: target.data } })))
+    } else console.log(JSON.stringify(command === 'history' ? archive.history() : command === 'decisions' ? archive.decisions() : archive.status(), null, 2))
+  } finally {
+    archive.close()
+  }
+} else {
+  throw new Error('Expected bind, pane, serve, synthesize, local, or manage')
+}
+
+function confirmDecimalRequests(value: string | undefined) {
+  return value && /^(?:0|[1-9][0-9]{0,3})$/.test(value) ? Number(value) : undefined
+}

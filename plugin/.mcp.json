@@ -1,0 +1,12 @@
+{
+  "historian": {
+    "type": "stdio",
+    "command": "${CLAUDE_PLUGIN_ROOT}/dist/historian",
+    "args": [
+      "serve"
+    ],
+    "env": {
+      "CLAUDE_PROJECT_DIR": "${CLAUDE_PROJECT_DIR}"
+    }
+  }
+}

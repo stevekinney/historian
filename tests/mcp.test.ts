@@ -1,0 +1,335 @@
+import { expect, test } from 'bun:test'
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { PNG } from 'pngjs'
+import { z } from 'zod'
+import { openArchive, operation } from '../source/archive'
+import { captureBatch } from '../source/capture-record'
+import { resolveProject } from '../source/project-identity'
+
+type StdioFixture = {
+  project: string
+  archive: ReturnType<typeof openArchive>
+  foreign: ReturnType<typeof openArchive>
+  client: Client
+  binding: (tool: z.infer<typeof operation>, foreignBinding?: boolean) => string
+  call: (tool: z.infer<typeof operation>, args: Record<string, unknown>, token?: string) => ReturnType<Client['callTool']>
+}
+
+async function withStdio(check: (fixture: StdioFixture) => Promise<void>) {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'historian-mcp-')))
+  const project = join(directory, 'project')
+  const foreignProject = join(directory, 'foreign')
+  const data = join(directory, 'archive')
+  mkdirSync(project)
+  mkdirSync(foreignProject)
+  const archive = openArchive(data, resolveProject(project))
+  const foreign = openArchive(data, resolveProject(foreignProject))
+  const client = new Client({ name: 'historian-test', version: '1' })
+  const transport = new StdioClientTransport({
+    command: process.execPath, args: [resolve('source/host.ts'), 'serve'], cwd: project,
+    env: { HISTORIAN_DATA_DIRECTORY: data, CLAUDE_PROJECT_DIR: project },
+    stderr: 'pipe',
+  })
+
+  function binding(tool: z.infer<typeof operation>, foreignBinding = false) {
+    return (foreignBinding ? foreign : archive).bind({
+      projectRoot: foreignBinding ? foreignProject : project,
+      sessionId: 'session', toolUseId: randomUUID(), operation: tool,
+    })
+  }
+
+  async function call(tool: z.infer<typeof operation>, args: Record<string, unknown>, token: string = binding(tool)) {
+    return client.callTool({ name: tool, arguments: { ...args, historianBinding: token } })
+  }
+
+  try {
+    await client.connect(transport)
+    await check({ project, archive, foreign, client, binding, call })
+  } finally {
+    await client.close()
+    archive.close()
+    foreign.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+test('stdio writes scoped notes and retains amendments and linked images', () =>
+  withStdio(async ({ project, foreign, client, binding, call }) => {
+    const listed = await client.listTools()
+    expect(listed.tools.map(tool => tool.name)).toEqual(['record_process_review', 'record_note', 'save_image', 'search_history', 'get_history', 'generate_artifact', 'list_process_experiments'])
+    expect(listed.tools.find(tool => tool.name === 'get_history')?.annotations?.readOnlyHint).toBe(true)
+
+    const receipt = z.object({ id: z.uuid(), projectRoot: z.string() })
+    const request = { text: 'Pick SQLite for offline history.', kind: 'decision', retryKey: 'storage-decision' }
+    const first = receipt.parse((await call('record_note', request)).structuredContent)
+    expect(first.projectRoot).toBe(project)
+    expect(receipt.parse((await call('record_note', request)).structuredContent).id).toBe(first.id)
+    expect((await call('record_note', { ...request, text: 'Changed payload' })).structuredContent).toEqual({ code: 'historian_source_conflict' })
+
+    const external = foreign.record('record_note', binding('record_note', true), 'Foreign record')
+    expect((await call('record_note', { text: 'Foreign citation', evidenceIds: [external.id] })).structuredContent)
+      .toEqual({ code: 'historian_reference_unavailable' })
+    expect((await call('get_history', { id: first.id }, binding('get_history', true))).structuredContent)
+      .toEqual({ code: 'historian_context_unavailable' })
+
+    const correction = receipt.parse((await call('record_note', {
+      text: 'Correction. SQLite stays local and the export is portable.', kind: 'correction',
+      amends: first.id, evidenceIds: [first.id],
+    })).structuredContent)
+    const png = new PNG({ width: 2, height: 1 })
+    png.data.fill(255)
+    const path = join(project, 'chart.png')
+    writeFileSync(path, PNG.sync.write(png))
+    const imageRequest = { path: 'chart.png', caption: 'Storage choice', anchor: first.id, retryKey: 'chart' }
+    const image = receipt.parse((await call('save_image', imageRequest)).structuredContent)
+    rmSync(path)
+    const stored = await call('get_history', { id: image.id, includeImage: true })
+    expect(stored.content).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'image', mimeType: 'image/png' })]))
+    expect(receipt.parse((await call('save_image', imageRequest)).structuredContent).id).toBe(image.id)
+    const lookup = binding('get_history')
+    const resolved = (await call('get_history', { id: first.id }, lookup)).structuredContent
+    expect(resolved).toMatchObject({
+      text: request.text,
+      provenance: { source: 'note', actor: 'model', session: 'session', worktree: project },
+      effectiveText: 'Correction. SQLite stays local and the export is portable.',
+      revisions: [{ receipt: { id: correction.id } }],
+      attachments: [{ id: image.id, image: { width: 2, height: 1 } }],
+    })
+    expect((await call('get_history', { id: first.id }, lookup)).structuredContent)
+      .toEqual({ code: 'historian_context_unavailable' })
+    expect((await call('get_history', { id: correction.id })).structuredContent).toMatchObject({
+      evidence: [{ id: first.id, text: request.text }],
+    })
+  }))
+
+test('stdio paginates search and reopens frozen exports and cited episodes', () =>
+  withStdio(async ({ archive, foreign, binding, call }) => {
+    const request = { text: 'Pick SQLite for offline history.' }
+    const recordedAt = Date.now() - 1
+    const first = archive.record('record_note', binding('record_note'), request.text, { now: recordedAt })
+    const correction = archive.record('record_note', binding('record_note'), 'SQLite stays local and the export is portable.', {
+      metadata: { kind: 'correction', amends: first.id },
+    })
+    foreign.record('record_note', binding('record_note', true), 'Foreign record')
+    expect((await call('search_history', { query: 'sqlite', limit: 1 })).structuredContent)
+      .toMatchObject({ matches: [{ id: correction.id }], nextOffset: 1 })
+    expect((await call('search_history', { query: 'sqlite', limit: 1, offset: 1 })).structuredContent)
+      .toMatchObject({ matches: [{ id: first.id }], nextOffset: null })
+    expect((await call('search_history', { query: 'foreign' })).structuredContent)
+      .toMatchObject({ matches: [], nextOffset: null })
+    expect((await call('generate_artifact', { preview: true, query: 'sqlite' })).structuredContent)
+      .toMatchObject({ count: 2, images: 0 })
+    const exported = (await call('generate_artifact', { kind: 'decision-map', query: 'sqlite' })).structuredContent
+    const manifestId = z.object({ manifestId: z.string().regex(/^[a-f0-9]{64}$/) }).parse(exported).manifestId
+    expect((await call('generate_artifact', { snapshot: manifestId })).structuredContent).toEqual(exported)
+
+    const token = z.object({ token: z.uuid() })
+    const lease = token.parse(archive.synthesize({ action: 'acquire' }))
+    const completion = token.parse(archive.synthesize({ action: 'classify', token: lease.token, label: 'decision activity' }))
+    expect(archive.synthesize({ action: 'finish', token: completion.token, text: JSON.stringify({
+      claims: [{ key: 'storage', topic: 'Storage', statement: request.text, status: 'adopted', attribution: 'model', confidence: 'explicit',
+        evidence: [{ evidenceId: first.id, quote: request.text }], rationale: null }], relationships: [],
+    }) })).toEqual({ state: 'done', claims: 1 })
+    const episodeId = 'episode:' + first.id + ':storage'
+    expect((await call('get_history', { id: episodeId, evidenceDepth: 1 })).structuredContent).toMatchObject({
+      id: episodeId, kind: 'episode', members: [{ id: first.id + ':storage', provenance: { source: 'synthesis', actor: 'model' } }],
+      evidence: [{ id: first.id, provenance: { source: 'note', actor: 'model' } }],
+    })
+    const scoped = { scope: { from: recordedAt, to: recordedAt } }
+    expect((await call('get_history', { id: first.id, ...scoped })).structuredContent)
+      .toMatchObject({ effectiveText: request.text, revisions: [], scopeOmitted: true })
+    expect((await call('get_history', { id: correction.id, ...scoped })).structuredContent)
+      .toEqual({ code: 'historian_reference_unavailable' })
+    expect((await call('get_history', { id: episodeId }, binding('get_history', true))).structuredContent)
+      .toEqual({ code: 'historian_context_unavailable' })
+  }))
+
+test('a local owner correction takes precedence over a later model amendment and stays in the portable history', () => {
+  const project = realpathSync(mkdtempSync(join(tmpdir(), 'historian-owner-correction-')))
+  const data = join(project, 'archive')
+  const archive = openArchive(data, resolveProject(project))
+  const binding = (tool: z.infer<typeof operation>) => archive.bind({
+    projectRoot: project, sessionId: 'model-session', toolUseId: randomUUID(), operation: tool,
+  })
+  try {
+    const originalText = 'Pick SQLite for offline history.'
+    const ownerText = 'Owner: SQLite applies only to offline test history.'
+    const first = archive.record('record_note', binding('record_note'), originalText)
+    const owner = Bun.spawnSync([process.execPath, resolve('source/host.ts'), 'manage', 'correct', first.id], {
+      cwd: project, env: { ...process.env, HISTORIAN_DATA_DIRECTORY: data },
+      stdin: Buffer.from(JSON.stringify({ text: ownerText })),
+    })
+    expect(owner.exitCode, owner.stderr.toString()).toBe(0)
+    const ownerReceipt = z.object({ id: z.uuid(), actor: z.literal('user') }).parse(JSON.parse(owner.stdout.toString()))
+    const laterModel = archive.record('record_note', binding('record_note'), 'Model suggestion: use SQLite for all history.', {
+      metadata: { kind: 'correction', amends: ownerReceipt.id },
+    })
+    expect(archive.read('get_history', binding('get_history'), { id: first.id })).toMatchObject({
+      text: originalText, effectiveText: ownerText,
+      revisions: expect.arrayContaining([
+        expect.objectContaining({ receipt: expect.objectContaining({ id: ownerReceipt.id, actor: 'user' }) }),
+        expect.objectContaining({ receipt: expect.objectContaining({ id: laterModel.id, actor: 'model' }) }),
+      ]),
+    })
+    const output = z.object({ path: z.string() }).parse(archive.artifact(binding('generate_artifact'), {}))
+    const json = JSON.parse(readFileSync(join(output.path, 'history.json'), 'utf8'))
+    expect(json.entries.find((entry: { id: string }) => entry.id === first.id)).toMatchObject({
+      text: ownerText, original: originalText, revisions: [{ id: ownerReceipt.id, actor: 'user' }, { id: laterModel.id, actor: 'model' }],
+    })
+  } finally {
+    archive.close()
+    rmSync(project, { recursive: true, force: true })
+  }
+})
+
+test('a model-authored note links to a host-attested recording request from its own turn', () => {
+  const project = realpathSync(mkdtempSync(join(tmpdir(), 'historian-request-evidence-')))
+  const archive = openArchive(join(project, 'archive'), resolveProject(project))
+  const context = { projectRoot: project, sessionId: 'host-session', turnId: 'user-turn' }
+  try {
+    const note = archive.record('record_note', archive.bind({
+      ...context, operation: 'record_note', toolUseId: 'write', recordingRequest: 'prompt-source',
+    }), 'The project chose SQLite.')
+    const read = () => archive.read('get_history', archive.bind({
+      ...context, operation: 'get_history', toolUseId: randomUUID(),
+    }), { id: note.id })
+    expect(read()).toMatchObject({ recordingRequestEvidence: null, provenance: { actor: 'model', recordingRequest: 'prompt-source' } })
+    expect(archive.capture(captureBatch.parse({ events: [{
+      ...context, actor: 'user', kind: 'session.append', sourceId: 'prompt-source', observedAt: Date.now(), sequence: 1,
+      text: 'Please record this decision in Historian.',
+    }] }).events)).toBe(1)
+    const requestId = archive.history().find(row => 'sourceId' in row.receipt)?.receipt.id
+    expect(typeof requestId).toBe('string')
+    expect(read()).toMatchObject({ recordingRequestEvidence: requestId, evidence: [
+      { id: requestId, provenance: { actor: 'user', turn: 'user-turn' } },
+    ] })
+    const artifact = z.object({ path: z.string() }).parse(archive.artifact(archive.bind({
+      ...context, operation: 'generate_artifact', toolUseId: 'export',
+    }), {}))
+    const reader = readFileSync(join(artifact.path, 'index.html'), 'utf8')
+    expect(reader).toContain('User recording request')
+    expect(reader).toContain('href="#e-' + requestId + '"')
+  } finally {
+    archive.close()
+    rmSync(project, { force: true, recursive: true })
+  }
+})
+
+test('re-extracting the same cited assertion honors its owner correction across claim IDs', () => {
+  const project = realpathSync(mkdtempSync(join(tmpdir(), 'historian-correction-replay-')))
+  const archive = openArchive(join(project, 'archive'), resolveProject(project))
+  const binding = (tool: z.infer<typeof operation>) => archive.bind({
+    projectRoot: project, sessionId: 'storage', toolUseId: randomUUID(), operation: tool,
+  })
+  const text = 'We chose SQLite for offline history. We chose SQLite snapshots for portability.'
+  const correction = 'SQLite is only approved for offline test history.'
+  const token = z.object({ token: z.uuid() })
+  try {
+    const original = archive.record('record_note', binding('record_note'), text)
+    const old = { key: 'offline', topic: 'Storage', statement: 'SQLite was approved for offline history.', status: 'adopted',
+      attribution: 'model', confidence: 'explicit', evidence: [{ evidenceId: original.id, quote: 'We chose SQLite for offline history.' }],
+      rationale: null }
+    const extract = (claims: unknown[]) => {
+      const lease = token.parse(archive.synthesize({ action: 'acquire' }))
+      const completion = token.parse(archive.synthesize({ action: 'classify', token: lease.token, label: 'decision activity' }))
+      expect(archive.synthesize({ action: 'finish', token: completion.token, text: JSON.stringify({ claims, relationships: [] }) }))
+        .toEqual({ state: 'done', claims: claims.length })
+    }
+    extract([old])
+    const amendment = archive.record('record_note', binding('record_note'), correction, {
+      actor: 'user', metadata: { kind: 'correction', amends: original.id + ':' + old.key },
+    })
+    const replay = { ...old, key: 'replay', evidence: [{ evidenceId: original.id, quote: 'SQLite for offline history.' }] }
+    const separate = { ...old, key: 'snapshots', statement: 'SQLite snapshots were approved for portability.',
+      evidence: [{ evidenceId: original.id, quote: 'We chose SQLite snapshots for portability.' }] }
+    extract([replay, separate])
+    const id = amendment.id + ':' + replay.key
+    expect(archive.read('get_history', binding('get_history'), { id })).toMatchObject({
+      text: old.statement, effectiveText: correction,
+      revisions: [{ receipt: { id: amendment.id, actor: 'user' }, text: correction }],
+    })
+    const otherId = amendment.id + ':' + separate.key
+    expect(archive.read('get_history', binding('get_history'), { id: otherId })).toMatchObject({
+      effectiveText: separate.statement, revisions: [],
+    })
+    const exported = z.object({ path: z.string() }).parse(archive.artifact(binding('generate_artifact'), { topic: 'Storage' }))
+    const data = JSON.parse(readFileSync(join(exported.path, 'history.json'), 'utf8'))
+    expect(data.entries.find((entry: { id: string }) => entry.id === id)).toMatchObject({
+      original: old.statement, text: correction,
+    })
+  } finally {
+    archive.close()
+    rmSync(project, { recursive: true, force: true })
+  }
+})
+
+test('saved process reviews retain scoped evidence, experiments and dated outcomes across archive opens', () =>
+  withStdio(async ({ project, archive, foreign, binding, call }) => {
+    const evidence = archive.record('record_note', binding('record_note'), 'Rollback owner was named during review.')
+    const outside = foreign.record('record_note', binding('record_note', true), 'Other project')
+    const proposal = { finding: 0, change: 'Ask for a rollback owner during intake.', successMeasure: 'No plans reopen for missing owners.' }
+    const findings = [{ stage: 'intake', kind: 'observation', text: 'The rollback owner was named late.', evidenceIds: [evidence.id] }]
+    const review = { scope: { session: 'session', topic: 'Migrations' }, findings, proposals: [proposal] }
+    expect((await call('record_process_review', { ...review, scope: { session: 'wrong' } })).structuredContent)
+      .toEqual({ code: 'historian_reference_unavailable' })
+    expect((await call('record_process_review', { ...review, findings: [{ ...findings[0], evidenceIds: [outside.id] }] })).structuredContent)
+      .toEqual({ code: 'historian_reference_unavailable' })
+    const { id } = z.object({ id: z.uuid() }).parse((await call('record_process_review', review)).structuredContent)
+    const filters = { limit: 5, offset: 0 }
+    expect(archive.pane(filters, false, undefined, { action: 'list', offset: 0 })).toMatchObject({
+      reviews: [{ id, findings: 1, label: 'Migrations' }],
+    })
+    const experimentId = randomUUID()
+    const experiment = { action: 'experiment' as const, reviewId: id, id: experimentId, ...proposal }
+    const outcome = { action: 'outcome' as const, reviewId: id, experimentId, id: randomUUID(), text: 'One of five plans reopened.' }
+    expect(archive.pane(filters, false, undefined, experiment)).toEqual({ saved: experimentId })
+    expect(archive.pane(filters, false, undefined, experiment)).toEqual({ saved: experimentId })
+    expect(archive.pane(filters, false, undefined, outcome)).toEqual({ saved: outcome.id })
+    const later = { ...outcome, id: randomUUID(), text: 'The following five plans stayed closed.' }
+    expect(archive.pane(filters, false, undefined, later)).toHaveProperty('saved')
+    expect((await call('list_process_experiments', { topic: 'migrations' })).structuredContent).toMatchObject({
+      experiments: [{ id: experimentId, reviewId: id, ...proposal, outcomes: [{ id: later.id }, { id: outcome.id }] }],
+      nextOffset: null,
+    })
+    expect((await call('list_process_experiments', { topic: 'unrelated' })).structuredContent).toMatchObject({ experiments: [] })
+    expect((await call('list_process_experiments', { from: Date.now() + 60_000 })).structuredContent).toMatchObject({
+      experiments: [{ id: experimentId, outcomes: [] }],
+    })
+    expect((await call('list_process_experiments', {}, binding('list_process_experiments', true))).structuredContent)
+      .toEqual({ code: 'historian_context_unavailable' })
+    const assessment = { experimentId, result: 'missed', recommendation: 'change', reason: 'One plan reopened.', outcomeIds: [outcome.id, later.id] }
+    const followUp = { scope: review.scope, findings: [], assessments: [assessment] }
+    expect((await call('record_process_review', { ...followUp, assessments: [{ ...assessment, outcomeIds: [randomUUID()] }] })).structuredContent)
+      .toEqual({ code: 'historian_reference_unavailable' })
+    expect((await call('record_process_review', { ...followUp, assessments: [{ ...assessment, outcomeIds: [] }] })).structuredContent)
+      .toEqual({ code: 'historian_invalid_process_assessment' })
+    expect((await call('record_process_review', { ...followUp, scope: { ...followUp.scope, from: Date.now() + 60_000 } })).structuredContent)
+      .toEqual({ code: 'historian_reference_unavailable' })
+    const followUpId = z.object({ id: z.uuid() }).parse((await call('record_process_review', followUp)).structuredContent).id
+    const reopened = openArchive(resolve(project, '../archive'), resolveProject(project))
+    try {
+      expect(reopened.pane(filters, false, undefined, { action: 'read', reviewId: id })).toMatchObject({
+        review: { findings, proposals: [proposal], experiments: [{
+          id: experimentId, ...proposal, outcomes: [
+            { at: expect.any(Number), text: outcome.text },
+            { at: expect.any(Number), text: 'The following five plans stayed closed.' },
+          ],
+        }] },
+      })
+      expect(() => foreign.pane(filters, false, undefined, { action: 'read', reviewId: id })).toThrow('historian_reference_unavailable')
+      expect(reopened.pane(filters, false, undefined, { action: 'read', reviewId: followUpId })).toMatchObject({
+        review: { followUps: [{ ...assessment, change: proposal.change, successMeasure: proposal.successMeasure,
+          outcomes: [{ id: outcome.id, text: outcome.text }, { id: later.id, text: later.text }] }] },
+      })
+      expect(() => reopened.pane(filters, false, undefined, { ...outcome, text: 'Different replay' })).toThrow('historian_source_conflict')
+      reopened.purge(resolveProject(project).archiveId)
+      expect(reopened.pane(filters, false, undefined, { action: 'list', offset: 0 })).toMatchObject({ reviews: [] })
+    } finally {
+      reopened.close()
+    }
+  }))

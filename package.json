@@ -1,0 +1,42 @@
+{
+  "name": "historian",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "bun scripts/build-plugins.ts",
+    "typecheck": "tsc --noEmit",
+    "verify:host-contract": "bun run build && bun run typecheck && bun run test && claude plugin validate --strict ./plugin && claude plugin test ./plugin && bun run tests/verify-host-contract.ts",
+    "test": "bun test",
+    "verify:concurrency": "bun test tests/archive-concurrency.test.ts tests/archive-recovery.test.ts",
+    "verify:disk-capacity": "bun run tests/verify-disk-capacity.ts",
+    "verify:capture-overhead": "bun run tests/verify-capture-overhead.ts",
+    "verify:browser-handoff": "bun run tests/verify-browser-handoff.ts",
+    "verify:offline-reader": "bun run tests/verify-offline-reader.ts",
+    "verify:skills": "bun run tests/verify-skills.ts",
+    "verify:process-retrospective": "bun run tests/verify-process-retrospective.ts",
+    "evaluate:history": "bun run tests/evaluate-history.ts",
+    "lint": "oxlint source plugin/hooks tests scripts",
+    "verify:release": "bun run tests/verify-release.ts",
+    "build:release": "bun scripts/build-plugins.ts --release",
+    "build:node": "bun run build:release",
+    "build:native-release": "bun scripts/build-plugins.ts --native",
+    "verify:clean-install": "bun tests/verify-clean-install.ts",
+    "verify:clean-node-install": "bun run verify:clean-install",
+    "verify:clean-native-install": "bun tests/verify-clean-install.ts --native"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "jpeg-js": "0.4.4",
+    "pngjs": "7.0.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "@types/pngjs": "6.0.5",
+    "oxlint": "1.95.0",
+    "playwright-core": "1.65.1",
+    "typescript": "7.0.2"
+  },
+  "packageManager": "bun@1.4.4"
+}

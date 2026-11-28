@@ -1,0 +1,96 @@
+#!/bin/sh
+set -eu
+umask 077
+
+fail() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+node_archive=true
+case "${1:-}" in
+  --native) node_archive=false; shift ;;
+  --node) shift ;;
+esac
+[ "$#" -ge 2 ] && [ "$#" -le 3 ] ||
+  fail 'Usage: install-historian [--native] <claude|codex> <version> [release-directory]'
+host=$1
+version=$2
+case "$host" in claude|codex) ;; *) fail 'Choose claude or codex.' ;; esac
+printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9_.-]+)?$' ||
+  fail 'Expected a release version such as 0.1.0.'
+case "$version" in *'
+'*) fail 'Release version must fit on one line.' ;; esac
+
+if [ "$node_archive" = true ]; then
+  target=node
+else
+  system=$(uname -s)
+  machine=$(uname -m)
+  case "$system/$machine" in
+    Darwin/arm64) target=darwin-arm64 ;;
+    Darwin/x86_64) target=darwin-x64 ;;
+    Linux/aarch64|Linux/arm64) target=linux-arm64 ;;
+    Linux/x86_64) target=linux-x64 ;;
+    *) fail "Historian has no build for $system/$machine." ;;
+  esac
+fi
+
+source_directory=$(CDPATH='' cd -- "${3:-$(dirname -- "$0")}" && pwd -P)
+if [ "$node_archive" = true ] && [ -f "$source_directory/node/SHA256SUMS" ]; then
+  source_directory=$source_directory/node
+fi
+archive=historian-$host-$version-$target.zip
+[ -f "$source_directory/$archive" ] || fail "Missing release archive $archive."
+checksum_list=$source_directory/SHA256SUMS
+[ -f "$checksum_list" ] || fail 'Missing SHA256SUMS.'
+expected=$(awk -v file="$archive" '
+  $2 == file {
+    if (NF != 2 || length($1) != 64 || $1 ~ /[^a-f0-9]/) exit 1
+    hash = $1
+    count++
+  }
+  END { if (count != 1) exit 1; print hash }
+' "$checksum_list") || fail "Expected one valid SHA-256 checksum for $archive."
+command -v "$host" >/dev/null 2>&1 || fail "Install the $host CLI before running this installer."
+
+staging=$(mktemp -d "${TMPDIR:-/tmp}/historian-install.XXXXXXXX")
+trap 'rm -rf -- "$staging"' EXIT
+trap 'exit 1' HUP INT TERM
+cp -- "$source_directory/$archive" "$staging/archive.zip"
+if command -v sha256sum >/dev/null 2>&1; then
+  actual=$(sha256sum < "$staging/archive.zip")
+else
+  actual=$(shasum -a 256 < "$staging/archive.zip")
+fi
+[ "${actual%% *}" = "$expected" ] || fail "SHA-256 checksum mismatch for $archive."
+if [ "$node_archive" = true ] &&
+    [ "$(node -p 'Number(process.versions.node.split(".")[0]) >= 24' 2>/dev/null)" != true ]; then
+  fail 'The Node release requires Node.js 24 or later on PATH. Use --native with the native release directory to install the fallback.'
+fi
+
+destination_parent=${HISTORIAN_INSTALL_DIRECTORY:-"${XDG_DATA_HOME:-$HOME/.local/share}/historian/marketplaces"}/$host/$target
+mkdir -p -- "$destination_parent"
+destination_parent=$(CDPATH='' cd -- "$destination_parent" && pwd -P)
+marketplace=$destination_parent/$version
+lock=$marketplace.lock
+mkdir -- "$lock" || fail "Another install is using $marketplace."
+prepared=
+trap 'rm -rf -- "$staging"; if [ -n "$prepared" ]; then rm -rf -- "$prepared"; fi; rmdir -- "$lock"' EXIT
+if [ -e "$marketplace" ] || [ -L "$marketplace" ]; then
+  [ -f "$marketplace/.historian-checksum" ] &&
+    [ "$(cat "$marketplace/.historian-checksum")" = "$expected" ] ||
+    fail "A different release already exists at $marketplace."
+else
+  prepared=$(mktemp -d "$destination_parent/.prepare.XXXXXXXX")
+  unzip -q "$staging/archive.zip" -d "$prepared"
+  "$prepared/historian/dist/historian" runtime >/dev/null
+  printf '%s\n' "$expected" > "$prepared/.historian-checksum"
+  mv -- "$prepared" "$marketplace"
+  prepared=
+fi
+
+"$host" plugin marketplace add "$marketplace" && case "$host" in
+  claude) claude plugin install historian@lostgradient --scope project ;;
+  codex) codex plugin add historian@lostgradient ;;
+esac

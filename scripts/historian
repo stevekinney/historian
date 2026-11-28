@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+system=$(uname -s)
+machine=$(uname -m)
+case "$system/$machine" in
+  Darwin/arm64) target=darwin-arm64 ;;
+  Darwin/x86_64) target=darwin-x64 ;;
+  Linux/aarch64|Linux/arm64) target=linux-arm64 ;;
+  Linux/x86_64) target=linux-x64 ;;
+  *) printf 'Historian has no build for %s/%s.\n' "$system" "$machine" >&2; exit 1 ;;
+esac
+
+case "$0" in
+  */*) directory=${0%/*} ;;
+  *) directory=. ;;
+esac
+binary=$directory/$target/historian
+if [ ! -x "$binary" ]; then
+  printf 'Historian is missing its %s executable. Reinstall the complete plugin.\n' "$target" >&2
+  exit 1
+fi
+exec "$binary" "$@"
