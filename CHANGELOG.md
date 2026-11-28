@@ -1,5 +1,11 @@
 # Historian release notes
 
+## 0.1.6
+
+- Preserve valid Claude Code capture events when another event in the batch is malformed. Retry an unacknowledged write once with the same event IDs.
+- Give prompts, responses, and Git, build, and test evidence priority when the capture queue fills. Archive status shows recent identifiable losses by session, event ID, and reason.
+- Upgrade both hosts before reopening a shared archive. The first 0.1.6 open adds capture loss tracking to the existing database.
+
 ## 0.1.5
 
 - Preserve the original project archive when Git is initialized in a directory Historian already records. Linked worktrees share the same history, and independent clones keep separate archives.
