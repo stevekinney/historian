@@ -2,5 +2,8 @@
   "name": "peanut-gallery",
   "version": "0.9.3",
   "description": "Plan, deliver and review software with evidence at each handoff.",
-  "author": { "name": "Lost Gradient" }
+  "author": {
+    "name": "Lost Gradient"
+  },
+  "icon": "./assets/icon.png"
 }

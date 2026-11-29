@@ -1,5 +1,5 @@
 {
-  "name": "lostgradient",
+  "name": "lostgradient-icon-preview",
   "description": "Lost Gradient plugins for software delivery and project history.",
   "owner": {
     "name": "Lost Gradient"
@@ -7,16 +7,20 @@
   "plugins": [
     {
       "name": "historian",
-      "displayName": "Historian",
-      "author": { "name": "Lost Gradient" },
+      "displayName": "Historian Icon Preview",
+      "author": {
+        "name": "Lost Gradient"
+      },
       "repository": "https://github.com/stevekinney/historian",
       "source": "./claude/historian",
       "description": "Browse local project history and decision evidence."
     },
     {
       "name": "peanut-gallery",
-      "displayName": "Peanut Gallery",
-      "author": { "name": "Lost Gradient" },
+      "displayName": "Peanut Gallery Icon Preview",
+      "author": {
+        "name": "Lost Gradient"
+      },
       "repository": "https://github.com/stevekinney/peanut-gallery",
       "description": "Plan, deliver and review software with evidence at each handoff.",
       "source": "./plugins/peanut-gallery"

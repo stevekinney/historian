@@ -3,13 +3,21 @@
   "displayName": "Historian",
   "version": "0.1.6",
   "description": "Build a local history of project decisions and their evidence, then review how you work in Claude Code.",
-  "author": { "name": "Lost Gradient" },
+  "author": {
+    "name": "Lost Gradient"
+  },
   "license": "MIT",
-  "keywords": ["project-history", "decision-records", "process-review", "local-first"],
+  "keywords": [
+    "project-history",
+    "decision-records",
+    "process-review",
+    "local-first"
+  ],
   "commands": {
     "open": {
       "description": "Browse Historian project history",
       "content": "Open the Historian history pane in an interactive Claude Code session."
     }
-  }
+  },
+  "icon": "./assets/icon.png"
 }
