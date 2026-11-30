@@ -82,6 +82,8 @@ try {
   const codex = findTool('codex')
   symlinkSync(claude, join(cliDirectory, 'claude'))
   symlinkSync(codex, join(cliDirectory, 'codex'))
+  // Keep the runner's configured Git available without inheriting its Bun path.
+  symlinkSync(findTool('git'), join(cliDirectory, 'git'))
   const sums = readFileSync(join(output, 'SHA256SUMS'), 'utf8').trim().split('\n')
   const expectedArchives = nodeArchive ? 2 : 8
   const archiveTarget = nodeArchive ? 'node' : '(?:darwin|linux)-(?:arm64|x64)'
@@ -308,7 +310,13 @@ try {
     const counts = z.object({ input: z.number().positive(), cacheRead: z.number().nonnegative(), output: z.number().positive() })
     counts.parse(claudeUsage.totals)
     assert.deepEqual(counts.parse(codexUsage.totals), { input: 27, cacheRead: 6, output: 9 })
-    const artifact = await ownerTool([join(codexInstall, 'dist/historian')], project, environment, 'generate_artifact', {})
+    const openedPath = join(fixture, 'opened-export')
+    const opener = process.platform === 'darwin' ? 'open' : 'xdg-open'
+    writeFileSync(join(cliDirectory, opener), '#!/bin/sh\nprintf "%s\\n" "$1" > "$HISTORIAN_TEST_OPENED_EXPORT"\n', { mode: 0o755 })
+    const artifact = await ownerTool([join(codexInstall, 'dist/historian')], project,
+      { ...environment, HISTORIAN_TEST_OPENED_EXPORT: openedPath }, 'generate_artifact', { open: true })
+    assert.equal(artifact.opened, true)
+    assert.equal(readFileSync(openedPath, 'utf8').trim(), join(String(artifact.path), 'index.html'))
     assert.equal(String(artifact.path).startsWith(join(data, 'projects', claudeNote.receipt.archiveId, 'exports') + '/'), true)
     assert(!existsSync(join(project, 'historian-exports')))
     const reopened = await ownerTool([join(claudeInstall, 'dist/historian')], project, environment, 'generate_artifact',

@@ -51,6 +51,16 @@
         ]
       }
     ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec \"$PLUGIN_ROOT/dist/historian\" capture hook codex"
+          }
+        ]
+      }
+    ],
     "SessionEnd": [
       {
         "hooks": [

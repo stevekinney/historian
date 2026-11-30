@@ -136,7 +136,7 @@ Launch the built or installed `dist/historian` with arguments `serve owner` usin
 | Review past work | `list_process_experiments` returns measures and outcome IDs. Use `record_process_review` to save findings and `manage_process_review` to list, read, save an experiment, or record an outcome. |
 | Read usage after a session | `get_usage` accepts `session` and a half-open epoch-millisecond window `from` and `to`. Use the native Claude session ID or a Codex ID prefixed with `codex:`. |
 
-Usage counts uncached input, cache reads, cache writes, and output separately. Claude Mod rows use turn totals at completion. Codex rows use verified request deltas observed in a bounded session-file tail on `Stop`. Child sessions with recorded ancestry join the family. Coverage codes identify missing telemetry and unpriced records. Direct API estimates cite published rates and can cover only part of a report. The report excludes account quota, external model charges, and background synthesis.
+Usage counts uncached input, cache reads, cache writes, and output separately. Claude Mod rows use turn totals at completion. Codex rows use verified request deltas observed in a bounded session-file tail on `Stop` or `SubagentStop`. Child sessions with recorded ancestry join the family. Coverage codes identify missing telemetry and unpriced records. Direct API estimates cite published rates and can cover only part of a report. The report excludes account quota, external model charges, and background synthesis.
 
 For assisted retrospectives, connect the owner server and link `fallback/historian-local-review` into the project's `.agents/skills/` for Codex or `.claude/skills/` for Claude Code. Ask for a review of intake, planning, design, or code review.
 

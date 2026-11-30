@@ -8,10 +8,11 @@ import { codexUsage } from './codex-usage.ts'
 import { z } from 'zod'
 import { captureEnabled, fallbackEvidence, fallbackHosts } from './fallback-capture.ts'
 
-const usageHook = z.object({
-  hook_event_name: z.literal('Stop'), transcript_path: z.string(), cwd: z.string(),
-  session_id: z.string(), turn_id: z.string(),
-})
+const usageContext = z.object({ cwd: z.string(), session_id: z.string(), turn_id: z.string() })
+const usageHook = z.discriminatedUnion('hook_event_name', [
+  usageContext.extend({ hook_event_name: z.literal('Stop'), transcript_path: z.string() }),
+  usageContext.extend({ hook_event_name: z.literal('SubagentStop'), agent_transcript_path: z.string(), agent_id: z.string() }),
+])
 
 type CaptureGroup = { events: IncomingEvidence[]; dropped: number; losses: CaptureLoss[] }
 
@@ -28,7 +29,8 @@ export async function runCapture(args: string[]) {
     const input = await readEnvelope(524_288)
     const event = host === 'mod' ? undefined : fallbackEvidence(host, input)
     const hook = host === 'codex' ? usageHook.safeParse(input).data : undefined
-    const usage = hook ? codexUsage(hook.transcript_path, hook.cwd, hook.session_id, hook.turn_id) : []
+    const usage = hook?.hook_event_name === 'Stop' ? codexUsage(hook.transcript_path, hook.cwd, hook.session_id, hook.turn_id) :
+      hook?.hook_event_name === 'SubagentStop' ? codexUsage(hook.agent_transcript_path, hook.cwd, hook.agent_id, hook.turn_id, hook.session_id) : []
     const batch = host === 'mod' ? captureEnvelope.parse(input) : { events: event ? [event, ...usage] : usage, gaps: [], losses: [] }
     const projects = new Map<string, CaptureGroup>()
     function group(root: string) {

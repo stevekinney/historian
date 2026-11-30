@@ -12,18 +12,19 @@ const metadata = z.object({ payload: z.object({
   cwd: z.string(), parent_thread_id: label.nullish(), model_provider: label.optional(),
   source: z.object({ subagent: z.object({ thread_spawn: z.object({ parent_thread_id: label }) }) }).optional().catch(undefined),
 }) })
-const context = z.object({ turn_id: label, cwd: z.string(), model: label.optional(), effort: label.nullish() })
+const context = z.object({ turn_id: label, root_turn_id: label.nullish(), cwd: z.string(), model: label.optional(), effort: label.nullish() })
 const tokenEvent = z.object({
   type: z.literal('token_count'),
   info: z.object({ total_token_usage: counters, last_token_usage: counters }),
 })
 
 /** Projects exact same-turn deltas from the host's cumulative and last-request counters. */
-export function codexUsage(path: string, projectRoot: string, threadId: string, turnId: string): IncomingEvidence[] {
+export function codexUsage(path: string, projectRoot: string, threadId: string, turnId: string, expectedParent?: string): IncomingEvidence[] {
   const transcript = codexTranscript(path, threadId)
   const header = metadata.safeParse(transcript?.first).data?.payload
   if (!transcript || header?.cwd !== projectRoot) return []
   const parent = header.parent_thread_id ?? header.source?.subagent.thread_spawn.parent_thread_id
+  if (expectedParent && parent !== expectedParent) return []
   const events: IncomingEvidence[] = []
   let prior = transcript.truncated ? undefined : [0, 0, 0, 0]
   let turn: z.infer<typeof context> | undefined
@@ -44,12 +45,12 @@ export function codexUsage(path: string, projectRoot: string, threadId: string, 
       const baseline = prior
       const verified = baseline && total.every((value, index) => value - baseline[index] === last[index])
       prior = total
-      if (!verified || turn?.turn_id !== turnId || turn.cwd !== projectRoot || last.every(value => value === 0) ||
+      if (!verified || !turn || (turn.turn_id !== turnId && (!expectedParent || turn.root_turn_id !== turnId)) || turn.cwd !== projectRoot || last.every(value => value === 0) ||
           last[1] + last[2] > last[0] || events.length >= 256) continue
       const observedAt = Date.parse(record.timestamp ?? '')
       const evidence = incomingEvidence.safeParse({
         kind: 'usage.sample', actor: 'host', captureMode: 'codex', projectRoot, sessionId: 'codex:' + threadId,
-        turnId, sourceId: 'tokens:' + turnId + ':' + total.join('-'), observedAt, sequence: 0,
+        turnId: turn.turn_id, sourceId: 'tokens:' + turn.turn_id + ':' + total.join('-'), observedAt, sequence: 0,
         model: turn.model, effort: turn.effort ?? undefined, provider: header.model_provider,
         parentSessionId: parent ? 'codex:' + parent : undefined,
         usage: { input: last[0] - last[1] - last[2], cacheRead: last[1], cacheWrite: last[2], output: last[3] },

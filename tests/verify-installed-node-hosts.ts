@@ -325,11 +325,13 @@ async function verifyCodex(codex: string, codexInstall: string, project: string,
       child.stdin.write('{"method":"initialized"}\n')
       const { data } = await request('hooks/list', { cwds: [project] })
       const hooks: { key: string; currentHash: string; command: string | null; sourcePath: string }[] = data[0].hooks
-      assert.equal(hooks.length, 6, JSON.stringify(hooks))
+      const manifest = JSON.parse(readFileSync(join(codexInstall, 'hooks.json'), 'utf8'))
+      const commands = 'SubagentStop' in manifest.hooks ? 6 : 5
+      assert.equal(hooks.length, commands + 1, JSON.stringify(hooks))
       for (const hook of hooks) {
         assert.equal(hook.sourcePath, join(codexInstall, 'hooks.json'))
       }
-      assert.equal(hooks.filter(hook => hook.command === 'exec "$PLUGIN_ROOT/dist/historian" capture hook codex').length, 5)
+      assert.equal(hooks.filter(hook => hook.command === 'exec "$PLUGIN_ROOT/dist/historian" capture hook codex').length, commands)
       const trust = Object.fromEntries(hooks.map(hook => [hook.key, { trusted_hash: hook.currentHash }]))
       await request('config/batchWrite', {
         edits: [{ keyPath: 'hooks.state', mergeStrategy: 'upsert', value: trust }], reloadUserConfig: true,

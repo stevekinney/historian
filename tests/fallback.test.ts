@@ -336,8 +336,11 @@ test('fresh owner stdio reports verified usage deltas for one project session fa
       { type: 'turn_context', payload: { turn_id: 'different', cwd: project, model: 'gpt-6-luna', effort: 'low' } },
       sample(counters(40, 10, 13), counters(10, 3, 4)),
     ].map(row => JSON.stringify(row)).join('\n') + '\n')
-    const stdin = Buffer.from(JSON.stringify({ cwd: project, session_id: thread, turn_id: 'tracked',
-      transcript_path: path, hook_event_name: 'Stop', last_assistant_message: 'Finished.' }))
+    const hook = parent ? { cwd: project, session_id: parent, turn_id: 'tracked',
+      agent_id: thread, agent_transcript_path: path, hook_event_name: 'SubagentStop' } :
+      { cwd: project, session_id: thread, turn_id: 'tracked', transcript_path: path,
+        hook_event_name: 'Stop', last_assistant_message: 'Finished.' }
+    const stdin = Buffer.from(JSON.stringify(hook))
     for (let repeat = 0; repeat < 2; repeat++) {
       const capture = Bun.spawnSync([process.execPath, host, 'capture', 'hook', 'codex'], { cwd: project, env, stdin })
       expect(capture.exitCode, capture.stderr.toString()).toBe(0)
