@@ -1,5 +1,9 @@
 # Historian release notes
 
+## 0.1.8
+
+- Count each Codex child request once in `get_usage`, including the first request when the child inherits a copy of its parent's history.
+
 ## 0.1.7
 
 - Read a session family's recorded model usage through the `get_usage` MCP tool, including a fresh stdio connection after the session ends.
