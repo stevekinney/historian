@@ -3,7 +3,10 @@ import { homedir } from 'node:os'
 import { basename, isAbsolute, join, relative, sep } from 'node:path'
 import { z } from 'zod'
 
-const sessionMetadata = z.object({ type: z.literal('session_meta'), payload: z.object({ id: z.string() }) })
+const sessionMetadata = z.object({
+  type: z.literal('session_meta'),
+  payload: z.object({ id: z.string(), subagent_history_start_ordinal: z.unknown().optional() }),
+})
 const executionEvent = z.object({
   type: z.literal('event_msg'),
   payload: z.object({
@@ -17,7 +20,8 @@ const tailBytes = 1024 * 1024
 
 /** Reads a verified header and complete lines from a bounded tail. */
 export function codexTranscript(path: string, threadId: string,
-  codexDirectory = process.env.CODEX_HOME ?? join(homedir(), '.codex')) {
+  codexDirectory = process.env.CODEX_HOME ?? join(homedir(), '.codex'),
+  options?: { skipInheritedHistory: boolean }) {
   if (!isAbsolute(path) || !basename(path).startsWith('rollout-') ||
       !basename(path).endsWith('-' + threadId + '.jsonl')) return
   let file: number | undefined
@@ -31,19 +35,35 @@ export function codexTranscript(path: string, threadId: string,
     const stat = fstatSync(file)
     if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0) return
 
-    const header = Buffer.alloc(Math.min(stat.size, headerBytes))
-    const firstLineEnd = header.subarray(0, readSync(file, header, 0, header.length, 0)).indexOf(10)
-    if (firstLineEnd < 0) return
-    const first = JSON.parse(header.toString('utf8', 0, firstLineEnd))
+    const prefixBuffer = Buffer.alloc(Math.min(stat.size, options?.skipInheritedHistory ? tailBytes : headerBytes))
+    const prefix = prefixBuffer.subarray(0, readSync(file, prefixBuffer, 0, prefixBuffer.length, 0))
+    const firstLineEnd = prefix.indexOf(10)
+    if (firstLineEnd < 0 || firstLineEnd >= headerBytes) return
+    const first = JSON.parse(prefix.toString('utf8', 0, firstLineEnd))
     const metadata = sessionMetadata.safeParse(first).data
     if (metadata?.payload.id !== threadId) return
 
-    const start = Math.max(0, stat.size - tailBytes)
-    const tail = Buffer.alloc(stat.size - start)
-    const lines = tail.toString('utf8', 0, readSync(file, tail, 0, tail.length, start)).split('\n')
+    let ownedStart = 0
+    const ordinal = metadata.payload.subagent_history_start_ordinal
+    if (options?.skipInheritedHistory && ordinal !== undefined) {
+      const boundary = z.int().nonnegative().safeParse(ordinal)
+      if (!boundary.success) return
+      // Codex copies parent records into child rollouts before this zero-based ordinal.
+      for (let record = 0; record < boundary.data; record++) {
+        const lineEnd = prefix.indexOf(10, ownedStart)
+        if (lineEnd < 0) return
+        ownedStart = lineEnd + 1
+      }
+    }
+
+    const start = Math.max(ownedStart, stat.size - tailBytes)
+    const truncated = start > ownedStart
+    const tail = prefix.length === stat.size ? prefix.subarray(start) : Buffer.alloc(stat.size - start)
+    const length = prefix.length === stat.size ? tail.length : readSync(file, tail, 0, tail.length, start)
+    const lines = tail.toString('utf8', 0, length).split('\n')
     lines.pop() // Ignore an append still in progress.
-    if (start > 0) lines.shift()
-    return { first, lines, truncated: start > 0 }
+    if (truncated) lines.shift()
+    return { first, lines, truncated }
   } catch {
     return undefined
   } finally {

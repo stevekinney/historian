@@ -20,7 +20,7 @@ const tokenEvent = z.object({
 
 /** Projects exact same-turn deltas from the host's cumulative and last-request counters. */
 export function codexUsage(path: string, projectRoot: string, threadId: string, turnId: string, expectedParent?: string): IncomingEvidence[] {
-  const transcript = codexTranscript(path, threadId)
+  const transcript = codexTranscript(path, threadId, undefined, { skipInheritedHistory: true })
   const header = metadata.safeParse(transcript?.first).data?.payload
   if (!transcript || header?.cwd !== projectRoot) return []
   const parent = header.parent_thread_id ?? header.source?.subagent.thread_spawn.parent_thread_id

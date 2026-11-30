@@ -328,9 +328,17 @@ test('fresh owner stdio reports verified usage deltas for one project session fa
       ({ timestamp, type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: total, last_token_usage: last } } })
     const first = sample(counters(10, 2, 3), counters(10, 2, 3))
     const path = join(storage, 'rollout-fixture-' + thread + '.jsonl')
+    const inherited = parent ? [
+      { type: 'session_meta', payload: { id: parent, cwd: project } },
+      { type: 'turn_context', payload: { turn_id: 'tracked', root_turn_id: 'tracked', cwd: project } },
+      sample(counters(100, 20, 30), counters(100, 20, 30)),
+    ] : []
     writeFileSync(path, [
-      { type: 'session_meta', payload: { id: thread, cwd: project, parent_thread_id: parent, model_provider: 'openai' } },
-      { type: 'turn_context', payload: { turn_id: 'tracked', cwd: project, model: 'gpt-6-luna', effort: 'low' } },
+      { type: 'session_meta', payload: { id: thread, cwd: project, parent_thread_id: parent, model_provider: 'openai',
+        ...(parent ? { subagent_history_start_ordinal: inherited.length + 1 } : {}) } },
+      ...inherited,
+      { type: 'turn_context', payload: { turn_id: parent ? 'child-turn' : 'tracked', root_turn_id: 'tracked',
+        cwd: project, model: 'gpt-6-luna', effort: 'low' } },
       first, first, sample(counters(22, 5, 7), counters(12, 3, 4)),
       sample(counters(30, 7, 9), counters(4, 1, 1)), // The cumulative change does not verify this delta.
       { type: 'turn_context', payload: { turn_id: 'different', cwd: project, model: 'gpt-6-luna', effort: 'low' } },
@@ -357,7 +365,8 @@ test('fresh owner stdio reports verified usage deltas for one project session fa
     expect(report.groups).toMatchObject([
       { session: 'codex:root', host: 'codex', model: 'gpt-6-luna', effort: 'low', parentSession: null, observations: 2,
         estimatedUsd: expect.any(Number), pricing: { source: 'https://developers.openai.com/api/docs/pricing' } },
-      { session: 'codex:child', parentSession: 'codex:root', observations: 2 },
+      { session: 'codex:child', parentSession: 'codex:root', observations: 2,
+        tokens: { input: 17, cacheRead: 5, cacheWrite: 0, output: 7 } },
     ])
     expect((await call('codex:root', at)).groups).toEqual([])
     expect((await call('codex:missing', at + 1)).coverage).toMatchObject({ gaps: expect.arrayContaining(['root_session_not_captured']) })
