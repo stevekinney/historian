@@ -1,7 +1,7 @@
 {
   "name": "historian",
   "displayName": "Historian",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Build a local history of project decisions and their evidence, then review how you work in Claude Code.",
   "author": { "name": "Lost Gradient" },
   "license": "MIT",

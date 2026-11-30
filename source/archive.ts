@@ -1,16 +1,19 @@
 import { artifactInput, artifactSnapshot, portableText } from './artifact-snapshot.ts'
-import { replayArtifact, writeArtifact } from './artifact-renderer.ts'
+import { readArtifact, replayArtifact, writeArtifact } from './artifact-renderer.ts'
 import { assertRecord, getHistory, historyFilters, historySelection, noteMetadata, readHistory, searchHistory, type HistoryFilters, type NoteMetadata } from './history-lookup.ts'
 import { advanceSynthesis, authorizeSynthesis, initializeSynthesis, synthesisCommand, synthesisSummary } from './synthesis.ts'
 import { createHash, randomUUID } from 'node:crypto'
+import { dirname, join } from 'node:path'
+import { existsSync, realpathSync } from 'node:fs'
+import { usageInput, usageReport } from './usage-report.ts'
 import { z } from 'zod'
 import { ArchiveError, type ProjectIdentity } from './project-identity.ts'
 import { projectImage } from './project-image.ts'
 import { capturedReceiptSchema, captureSettings, projectExcerpt, type CaptureSettingsAction, type IncomingEvidence } from './capture-record.ts'
-import { openArchiveDatabase, readCaptureSettings, writeCapture } from './archive-storage.ts'
+import { archiveFilename, openArchiveDatabase, readCaptureSettings, writeCapture } from './archive-storage.ts'
 import { cleanReview, experimentHistoryInput, initializeProcessReviews, listProcessExperiments, processLedger, type ProcessAction, type ProcessReviewInput } from './process-review.ts'
 
-export const operation = z.enum(['record_note', 'save_image', 'search_history', 'get_history', 'generate_artifact', 'record_process_review', 'list_process_experiments'])
+export const operation = z.enum(['record_note', 'save_image', 'search_history', 'get_history', 'generate_artifact', 'record_process_review', 'list_process_experiments', 'get_usage'])
 type Operation = z.infer<typeof operation>
 
 export const bindingInput = z.object({
@@ -148,11 +151,12 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
       })
     },
     capture: (events: IncomingEvidence[], dropped = 0, now = Date.now()) => writeCapture(database, identity, events, dropped, now),
-    read(tool: 'search_history' | 'get_history' | 'list_process_experiments', token: string | undefined, input: unknown) {
+    read(tool: 'search_history' | 'get_history' | 'list_process_experiments' | 'get_usage', token: string | undefined, input: unknown) {
       return database.transaction(() => {
         const binding = findBinding.get(token ?? '', identity.projectRoot, tool, Date.now())
         if (!binding) throw new ArchiveError('historian_context_unavailable')
         database.run('DELETE FROM bindings WHERE token = ?', [token ?? ''])
+        if (tool === 'get_usage') return usageReport(database, identity.archiveId, usageInput.parse(input))
         if (tool === 'search_history') return searchHistory(database, historyFilters.parse(input))
         if (tool === 'list_process_experiments') return listProcessExperiments(database, experimentHistoryInput.parse(input))
         const selection = historySelection.parse(input)
@@ -237,14 +241,21 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         database.run('DELETE FROM bindings WHERE token = ?', [token ?? ''])
         return selection.snapshot ? null : artifactSnapshot(database, selection)
       })
-      if (!snapshot && selection.snapshot) return replayArtifact(identity.projectRoot, identity.archiveId, selection.snapshot)
+      if (!snapshot && selection.snapshot) {
+        const directory = realpathSync(dirname(archiveFilename(dataDirectory, identity.archiveId)))
+        const previous = join(identity.projectRoot, 'historian-exports')
+        if (!existsSync(join(directory, 'exports', selection.snapshot)) && existsSync(join(previous, selection.snapshot))) {
+          return readArtifact(previous, identity.archiveId, selection.snapshot)
+        }
+        return replayArtifact(directory, identity.archiveId, selection.snapshot)
+      }
       if (!snapshot) throw new ArchiveError('historian_snapshot_unavailable')
       if (selection.preview) return {
         count: snapshot.data.entries.length,
         records: snapshot.data.entries.map(entry => ({ id: entry.id, topic: entry.topic, excerpt: entry.text.slice(0, 160) })),
         images: snapshot.files.length, omissions: snapshot.data.omissions,
       }
-      return writeArtifact(identity.projectRoot, identity.archiveId, snapshot)
+      return writeArtifact(realpathSync(dirname(archiveFilename(dataDirectory, identity.archiveId))), identity.archiveId, snapshot)
     },
     history() {
       return database.query<Observation, []>(

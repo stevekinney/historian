@@ -18,8 +18,8 @@ type ParametersFor<Parameters extends Bindings> = Parameters extends SQLInputVal
 export class Database implements Disposable {
   private readonly connection: BunDatabase | DatabaseSync
 
-  constructor(filename: string) {
-    this.connection = bunDatabase ? new bunDatabase(filename) : new DatabaseSync(filename)
+  constructor(filename: string, readOnly = false) {
+    this.connection = bunDatabase ? new bunDatabase(filename, { readonly: readOnly }) : new DatabaseSync(filename, { readOnly })
   }
 
   exec(sql: string) {

@@ -19,13 +19,13 @@ Run `bun install --frozen-lockfile` and `bun run build:release` to build two por
 Starting with Historian `0.1.3`, use the same `install-historian` script for a fresh portable install or an upgrade. Download it with `SHA256SUMS` and the ZIP for your host from the corresponding [GitHub release](https://github.com/stevekinney/historian/releases) into one directory, then run it from your project.
 
 ```sh
-sh /path/to/release/install-historian claude 0.1.6
-sh /path/to/release/install-historian codex 0.1.6
+sh /path/to/release/install-historian claude 0.1.7
+sh /path/to/release/install-historian codex 0.1.7
 ```
 
 The installer checks the selected ZIP's SHA-256 before extracting it and registering the local marketplace. Installed marketplace files live under `~/.local/share/historian/marketplaces/` by default. Set `HISTORIAN_INSTALL_DIRECTORY` to choose another location. Review and trust the installed Codex hooks before starting a new session.
 
-The script upgrades existing portable installs from `0.1.1` through `0.1.5` using the same commands. Close sessions using the shared archive, upgrade both plugins, then start new sessions. The first `0.1.6` open upgrades the existing SQLite archive to schema 2. Older plugin versions cannot open that schema. Codex may ask you to review and trust its hooks again.
+The script upgrades existing portable installs from `0.1.1` through `0.1.6` using the same commands. Close sessions using the shared archive, upgrade both plugins, then start new sessions. The first `0.1.6` open upgrades the existing SQLite archive to schema 2. Older plugin versions cannot open that schema. Codex may ask you to review and trust its hooks again.
 
 Run `bun run verify:clean-install` to rehearse both Node installs with Bun off the hosts' `PATH` and loopback model fixtures. The verifier checks that a Claude MCP note, a Codex MCP note and screenshot, and a Codex hook event share one SQLite archive under distinct host sessions. It also checks that the Codex tools reject missing or conflicting host metadata and that the installed timeline can read a decision and its linked Claude evidence. Set `HISTORIAN_TEST_NODE` to an absolute Node executable path to test a specific release. The release rehearsal builds the ZIPs once and verifies those same files on macOS and Linux, arm64 and x64, using Node 24.22.1.
 
@@ -47,8 +47,8 @@ For local rehearsal, pass the absolute path to the staged `release/marketplace/`
 Run `bun run build:native-release` on macOS to build platform-specific ZIPs for macOS arm64 and x64 and glibc Linux arm64 and x64. The ZIPs and their checksum list live directly under `release/`. The macOS executables are ad-hoc signed for local rehearsal. Pass `--native` to select the executable for your operating system and CPU.
 
 ```sh
-sh /path/to/release/install-historian --native claude 0.1.6
-sh /path/to/release/install-historian --native codex 0.1.6
+sh /path/to/release/install-historian --native claude 0.1.7
+sh /path/to/release/install-historian --native codex 0.1.7
 ```
 
 Run `bun run verify:clean-native-install` locally to verify checksum rejection, binary architecture, and the installed hook or MCP entry point. The credentialed `verify:release` includes this check and the live Claude gates.
@@ -62,9 +62,9 @@ The native fallback is available as a local build. The public Lost Gradient mark
 With the workspace dependencies installed, run the Historian host with Node 26.6.0 from your project directory. The Node host uses `node:sqlite` for the existing project archive. The packaged plugins still provide native launchers.
 
 ```sh
-node /absolute/path/to/historian/source/host.ts local status
-node /absolute/path/to/historian/source/host.ts local hooks claude
-node /absolute/path/to/historian/source/host.ts local hooks codex
+node /absolute/path/to/historian/source/host.ts manage status
+node /absolute/path/to/historian/source/host.ts manage hooks claude
+node /absolute/path/to/historian/source/host.ts manage hooks codex
 ```
 
 The last two commands generate host-specific hook settings that invoke the Node writer. For Claude's classic hooks, run Claude Code with `HISTORIAN_CAPTURE_MODE=classic`. For Codex, review and trust the generated hooks in the host. Register one capture configuration per host. The read-only `source/node-companion.ts` remains available for aggregate counts and recent tool outcomes from an explicitly selected archive.
@@ -115,7 +115,7 @@ From the checkout or worktree, run `<path-to-historian-executable> manage status
 
 For Claude Code Mods, status also lists up to 30 recent losses with the session, event kind, source ID, and reason. Reasons cover rejected event data, unacknowledged writes, buffer overflow, and the final batch limit at shutdown. An unacknowledged batch gets one retry while the Mod is running. When space runs out, Historian keeps prompts, responses, and Git, build, and test evidence ahead of routine activity. Earlier archives recorded only a total. If the final write fails or the host exits before reporting a loss, that loss can still be missing from status.
 
-Open the Settings tab in `/historian:open` to pause or resume the archive, edit excluded paths, set the excerpt limit, or change the daily automatic synthesis allowance. Changes apply to Claude and Codex capture and to all linked worktrees using that archive. Read the same policy from either host with `local status`.
+Open the Settings tab in `/historian:open` to pause or resume the archive, edit excluded paths, set the excerpt limit, or change the daily automatic synthesis allowance. Changes apply to Claude and Codex capture and to all linked worktrees using that archive. Read the same policy from either host with `manage status`.
 
 Use `manage configure '{"excerptBytes":1024,"excludedPaths":["private"],"automaticRequestsPerDay":0}'` to change the policy from the command line. Exclusions apply to recorded tool paths and literal path mentions in new excerpts. Set the excerpt limit to zero to capture metadata without automatic text excerpts. New archives start with automatic synthesis off. A positive daily allowance lets the Claude Code Mod send selected redacted evidence, including eligible queued evidence, to Claude. Existing archives keep their previous allowance. Use `manage decisions` to inspect accepted claims and their citations.
 
@@ -125,34 +125,31 @@ For an owner-authored amendment, run the companion with `manage correct <record-
 
 ## Use Historian without Mods
 
-After building Historian, set `HISTORIAN_HOST` to the path to the built or installed `dist/historian` executable. Run the local commands from the project or linked worktree you want to inspect. They work with either assistant and from an ordinary shell. They resolve the archive using the same checkout identity and `HISTORIAN_DATA_DIRECTORY` as the Mod.
+Launch the built or installed `dist/historian` with arguments `serve owner` using a local stdio MCP client. Start it with the intended project or linked worktree as its working directory, and use the same `HISTORIAN_DATA_DIRECTORY` as capture. The owner server grants archive write access to its local client. Connect it to a client you trust. An assessment runner can launch a fresh server after a session exits.
 
-```sh
-"$HISTORIAN_HOST" local status
-"$HISTORIAN_HOST" local search '{"query":"offline","limit":10}'
-"$HISTORIAN_HOST" local evidence '{"id":"RECORD_ID","evidenceDepth":4}'
-printf '%s\n' '{"text":"Keep the index local.","kind":"decision"}' | "$HISTORIAN_HOST" local note
-"$HISTORIAN_HOST" local image '{"path":"proof.png","sourceKind":"screenshot","caption":"Offline startup"}'
-"$HISTORIAN_HOST" local open '{"kind":"retrospective","limit":50}'
-"$HISTORIAN_HOST" local export '{"kind":"decision-map","includeImages":true}'
-```
+| Task | Tool |
+| --- | --- |
+| Check capture coverage | `get_status` returns policy, pending synthesis, and recent capture sessions. |
+| Read evidence | `search_history` accepts project scope filters. Pass the same filters to `get_history` when opening a citation. |
+| Record evidence | `record_note` and `save_image` preserve manual owner provenance. Images can use a project-relative path or base64 bytes. |
+| Generate or open an export | `generate_artifact` writes under the archive's `exports/` directory. Pass `open: true` to request the local browser opener. Pass `snapshot` with its manifest ID to replay a frozen bundle. |
+| Review past work | `list_process_experiments` returns measures and outcome IDs. Use `record_process_review` to save findings and `manage_process_review` to list, read, save an experiment, or record an outcome. |
+| Read usage after a session | `get_usage` accepts `session` and a half-open epoch-millisecond window `from` and `to`. Use the native Claude session ID or a Codex ID prefixed with `codex:`. |
 
-`local open` writes a frozen, offline HTML reader and opens it in your browser when an opener is available. The reader shows the narrative, decision graph, timeline, and evidence. Both commands return the bundle's location and manifest ID. Use `local open '{"snapshot":"MANIFEST_ID"}'` from the worktree that published the bundle to verify and reopen it. Images are included only on request. Owner-written notes and images from the local commands carry manual provenance. Set an image's `anchor` to a record ID or attach `evidenceIds` to a note to connect it to a host session's evidence.
+Usage counts uncached input, cache reads, cache writes, and output separately. Claude Mod rows use turn totals at completion. Codex rows use verified request deltas observed in a bounded session-file tail on `Stop`. Child sessions with recorded ancestry join the family. Coverage codes identify missing telemetry and unpriced records. Direct API estimates cite published rates and can cover only part of a report. The report excludes account quota, external model charges, and background synthesis.
 
-Use `local process '{"action":"list"}'` to find saved reviews. Use `{"action":"read","reviewId":"REVIEW_ID"}` to read one. To save an experiment, pass `{"action":"experiment","reviewId":"REVIEW_ID","id":"EXPERIMENT_ID","finding":0,"change":"Try offline startup","successMeasure":"One successful offline start"}` with a unique lowercase ID of at least eight characters and a zero-based finding index. To record an outcome, pass `{"action":"outcome","reviewId":"REVIEW_ID","experimentId":"EXPERIMENT_ID","id":"OUTCOME_ID","text":"One offline start passed."}`. Use `local experiments` to retrieve the original measures and dated outcomes. Existing reviews and experiments are shared with the Mod's Process Review tab.
-
-For assisted retrospectives, link the directory `fallback/historian-local-review` into the project's `.agents/skills/` for Codex or `.claude/skills/` for Claude Code. Set `HISTORIAN_HOST` in the assistant's launch environment or give it the absolute host path. Ask it to use the `historian-local-review` skill for a review of intake, planning, design, or code review. The skill reads the archive, compares experiments with their success measures, and can save a review on request.
+For assisted retrospectives, connect the owner server and link `fallback/historian-local-review` into the project's `.agents/skills/` for Codex or `.claude/skills/` for Claude Code. Ask for a review of intake, planning, design, or code review.
 
 ### Enable lifecycle capture
 
-Generate the hook configuration with `"$HISTORIAN_HOST" local hooks claude` or `"$HISTORIAN_HOST" local hooks codex`. These standalone settings point to the executable that generated them. Regenerate them if you move the executable. Packaged hooks resolve the executable relative to the installed plugin.
+Generate the hook configuration with `"$HISTORIAN_HOST" manage hooks claude` or `"$HISTORIAN_HOST" manage hooks codex`. These standalone settings point to the executable that generated them. Regenerate them if you move the executable. Packaged hooks resolve the executable relative to the installed plugin.
 
 - For classic Claude Code, merge the generated entries into the `hooks` property of `.claude/settings.local.json` or `~/.claude/settings.json`. Start Claude with `HISTORIAN_CAPTURE_MODE=classic claude`. That setting selects the classic recorder for the entire process and disables Mod capture, session-bound Mod tool bindings, and background synthesis in that process. Unset the variable or set it to `mod` before launching to use the Mod again. See the [Claude Code hook reference](https://code.claude.com/docs/en/hooks).
 - For Codex, install the built `codex-plugin/` package through a marketplace or merge the standalone entries into `.codex/hooks.json` in a trusted project or `~/.codex/hooks.json` for user-wide capture. Review and trust the generated definitions using `/hooks` in the CLI or **Settings** → **Hooks** in the desktop app. Register these definitions at one scope for each host to avoid repeated deliveries. See the [Codex hook reference](https://learn.chatgpt.com/docs/hooks).
 
 The installed Codex plugin also exposes `record_note` and `save_image`. Trust the plugin’s `UserPromptSubmit` MCP hook and start a fresh turn before asking Codex to record something. For a screenshot, give it a project-relative PNG or JPEG path. The tools use the project, session, and turn supplied by Codex and return `historian_context_unavailable` when that context cannot be verified.
 
-Both recorders capture bounded, redacted prompt and assistant excerpts, session boundaries, and selected edit, Git, build, and test events. The recorder uses the hook fields that the installed host supplies. It recognizes selected shell commands after a simple project-local `cd`, including `check` and `check:…` package scripts. When a compound shell call obscures the individual command outcome, Historian records it as unknown. For Bash, Historian reads a bounded portion of the local Codex session file and matches the completed execution event by thread, turn, and tool call ID. It keeps only the exit code and outcome from that event. If there is no verifiable match, such as in an ephemeral session without structured outcome metadata, the result stays unknown. `local status` reports the recorder and observed event kinds for the latest 20 captured sessions. Classic and Codex use separate session IDs within the same archive. Set `HISTORIAN_CAPTURE_MODE=manual` before launch to disable automatic capture while keeping the local commands available. Fallback capture does not submit background model requests. Its assisted reviews run on demand against local evidence.
+Both recorders capture bounded, redacted prompt and assistant excerpts, session boundaries, and selected edit, Git, build, and test events. The recorder uses the hook fields that the installed host supplies. It recognizes selected shell commands after a simple project-local `cd`, including `check` and `check:…` package scripts. When a compound shell call obscures the individual command outcome, Historian records it as unknown. For Bash, Historian reads a bounded portion of the local Codex session file and matches the completed execution event by thread, turn, and tool call ID. It keeps only the exit code and outcome from that event. If there is no verifiable match, such as in an ephemeral session without structured outcome metadata, the result stays unknown. The owner MCP tool `get_status` reports the recorder and observed event kinds for the latest 20 captured sessions. Classic and Codex use separate session IDs within the same archive. Set `HISTORIAN_CAPTURE_MODE=manual` before launch to disable automatic capture while keeping the local commands available. Fallback capture does not submit background model requests. Its assisted reviews run on demand against local evidence.
 
 ## Verification
 

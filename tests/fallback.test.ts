@@ -1,3 +1,4 @@
+import { ownerTool } from './owner-tool.ts'
 import { expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -49,7 +50,7 @@ test('pane settings govern Claude Mod and Codex capture in the same archive', ()
     expect(pane(configure.settings).policy).toMatchObject({ ...policy, automaticRequestsPerDay: 0 })
     expect(pane({ action: 'pause', paused: true }).coverage.paused).toBe(true)
     capture('paused-turn')
-    expect(read(['local', 'status'])).toMatchObject({ archiveId: initial.archiveId, paused: true, observations: 0 })
+    expect(read(['manage', 'status'])).toMatchObject({ archiveId: initial.archiveId, paused: true, observations: 0 })
     expect(pane({ action: 'pause', paused: false }).coverage.paused).toBe(false)
     capture('recorded-turn')
     expect(read(['manage', 'history']).map((row: { receipt: object }) => row.receipt)).toMatchObject([
@@ -58,7 +59,7 @@ test('pane settings govern Claude Mod and Codex capture in the same archive', ()
     expect(read(['synthesize'], { projectRoot, command: { action: 'acquire' } })).toEqual({ state: 'budget' })
     expect(pane({ action: 'configure', policy: { automaticRequestsPerDay: 2 } }).policy)
       .toMatchObject({ ...policy, automaticRequestsPerDay: 2 })
-    expect(read(['local', 'status'])).toMatchObject({ archiveId: initial.archiveId, capture: { ...policy, automaticRequestsPerDay: 2 } })
+    expect(read(['manage', 'status'])).toMatchObject({ archiveId: initial.archiveId, capture: { ...policy, automaticRequestsPerDay: 2 } })
     expect(read(['synthesize'], { projectRoot, command: { action: 'acquire' } })).toMatchObject({ state: 'classify' })
   } finally {
     rmSync(projectRoot, { recursive: true, force: true })
@@ -265,29 +266,25 @@ function localArchiveFixture() {
   const bind = (tool: z.infer<typeof operation>) => archive.bind({
     projectRoot: directory, sessionId: 'test-reader', toolUseId: crypto.randomUUID(), operation: tool,
   })
-  function local(command: string, argument?: unknown, input?: unknown) {
-    const result = Bun.spawnSync([process.execPath, host, 'local', command, ...(argument === undefined ? [] : [JSON.stringify(argument)])], {
-      cwd: directory, env, stdin: input === undefined ? 'ignore' : Buffer.from(JSON.stringify(input)),
-    })
-    expect(result.exitCode, result.stderr.toString()).toBe(0)
-    return JSON.parse(result.stdout.toString())
-  }
+  const local = (name: string, input: Record<string, unknown> = {}) => ownerTool([process.execPath, host], directory, env, name, input)
   return { directory, local, archive, bind, close: () => {
     archive.close()
     rmSync(directory, { recursive: true, force: true })
   } }
 }
 
-test('owner-only commands record a note and screenshot and publish an offline history', () => {
+test('owner-only commands record a note and screenshot and publish an offline history', async () => {
   const { directory, local, archive, bind, close } = localArchiveFixture()
   try {
-    const note = local('note', undefined, { text: 'Keep the index local.', kind: 'decision' })
+    const note = await local('record_note', { text: 'Keep the index local.', kind: 'decision' })
     writeFileSync(join(directory, 'proof.jpg'), encode({ width: 1, height: 1, data: Buffer.from([0, 0, 0, 255]) }).data)
-    const image = local('image', { path: 'proof.jpg', sourceKind: 'screenshot', anchor: note.id, caption: 'Local index' })
+    const image = await local('save_image', { path: 'proof.jpg', sourceKind: 'screenshot', anchor: note.id, caption: 'Local index' })
     const evidence = archive.read('get_history', bind('get_history'), { id: image.id })
     expect(evidence).toMatchObject({ provenance: { actor: 'user', captureMode: 'manual', session: 'local-owner' } })
-    const published = local('export', { includeImages: true })
-    const html = readFileSync(join(published.path, 'index.html'), 'utf8')
+    const published = await local('generate_artifact', { includeImages: true })
+    const html = readFileSync(join(String(published.path), 'index.html'), 'utf8')
+    expect(String(published.path)).toStartWith(join(directory, 'archive', 'projects'))
+    expect(existsSync(join(directory, 'historian-exports'))).toBe(false)
     expect(html).toContain('Keep the index local.')
     expect(html).toContain('<dt>Recorder</dt><dd>manual</dd>')
     expect(archive.status().pending).toBe(0)
@@ -296,22 +293,73 @@ test('owner-only commands record a note and screenshot and publish an offline hi
   }
 })
 
-test('a local process review can save an experiment and retrieve its success measure with outcomes', () => {
+test('a local process review can save an experiment and retrieve its success measure with outcomes', async () => {
   const { local, archive, bind, close } = localArchiveFixture()
   try {
     const note = archive.record('record_note', bind('record_note'), 'Keep the index local.', { metadata: { kind: 'decision' } })
-    const review = local('save-review', undefined, {
+    const review = await local('record_process_review', {
       scope: {}, findings: [{ stage: 'design', kind: 'observation', text: 'The index stayed local.', evidenceIds: [note.id] }],
     })
     const experimentId = 'local-experiment'
-    local('process', { action: 'experiment', reviewId: review.id, id: experimentId,
-      finding: 0, change: 'Test offline startup.', successMeasure: 'One successful offline start.' })
-    local('process', { action: 'outcome', reviewId: review.id, experimentId, id: 'local-outcome', text: 'One offline start passed.' })
+    await local('manage_process_review', { action: { action: 'experiment', reviewId: review.id, id: experimentId,
+      finding: 0, change: 'Test offline startup.', successMeasure: 'One successful offline start.' } })
+    await local('manage_process_review', { action: { action: 'outcome', reviewId: review.id, experimentId, id: 'local-outcome', text: 'One offline start passed.' } })
     expect(archive.read('list_process_experiments', bind('list_process_experiments'), {})).toMatchObject({
       experiments: [expect.objectContaining({ id: experimentId, successMeasure: 'One successful offline start.',
         outcomes: [expect.objectContaining({ id: 'local-outcome' })] })],
     })
   } finally {
     close()
+  }
+})
+
+test('fresh owner stdio reports verified usage deltas for one project session family after capture exits', async () => {
+  const project = realpathSync(mkdtempSync(join(tmpdir(), 'historian-usage-')))
+  const data = join(project, 'data')
+  const codexHome = join(project, 'codex')
+  const storage = join(codexHome, 'sessions')
+  const env = { ...process.env, CODEX_HOME: codexHome, HISTORIAN_DATA_DIRECTORY: data, HISTORIAN_CAPTURE_MODE: 'mod' }
+  mkdirSync(storage, { recursive: true })
+  function emit(thread: string, parent: string | null) {
+    const timestamp = '2026-11-30T12:00:00Z'
+    const counters = (input: number, cached: number, output: number) =>
+      ({ input_tokens: input, cached_input_tokens: cached, output_tokens: output })
+    const sample = (total: ReturnType<typeof counters>, last: ReturnType<typeof counters>) =>
+      ({ timestamp, type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: total, last_token_usage: last } } })
+    const first = sample(counters(10, 2, 3), counters(10, 2, 3))
+    const path = join(storage, 'rollout-fixture-' + thread + '.jsonl')
+    writeFileSync(path, [
+      { type: 'session_meta', payload: { id: thread, cwd: project, parent_thread_id: parent, model_provider: 'openai' } },
+      { type: 'turn_context', payload: { turn_id: 'tracked', cwd: project, model: 'gpt-6-luna', effort: 'low' } },
+      first, first, sample(counters(22, 5, 7), counters(12, 3, 4)),
+      sample(counters(30, 7, 9), counters(4, 1, 1)), // The cumulative change does not verify this delta.
+      { type: 'turn_context', payload: { turn_id: 'different', cwd: project, model: 'gpt-6-luna', effort: 'low' } },
+      sample(counters(40, 10, 13), counters(10, 3, 4)),
+    ].map(row => JSON.stringify(row)).join('\n') + '\n')
+    const stdin = Buffer.from(JSON.stringify({ cwd: project, session_id: thread, turn_id: 'tracked',
+      transcript_path: path, hook_event_name: 'Stop', last_assistant_message: 'Finished.' }))
+    for (let repeat = 0; repeat < 2; repeat++) {
+      const capture = Bun.spawnSync([process.execPath, host, 'capture', 'hook', 'codex'], { cwd: project, env, stdin })
+      expect(capture.exitCode, capture.stderr.toString()).toBe(0)
+    }
+  }
+  try {
+    emit('root', null)
+    emit('child', 'root')
+    emit('unrelated', null)
+    const call = (session: string, to: number) => ownerTool([process.execPath, host], project, env, 'get_usage', { session, from: 0, to })
+    const at = Date.parse('2026-11-30T12:00:00Z')
+    const report = await call('codex:root', at + 1)
+    expect(report.totals).toEqual({ input: 34, cacheRead: 10, cacheWrite: 0, output: 14 })
+    expect(report.groups).toMatchObject([
+      { session: 'codex:root', host: 'codex', model: 'gpt-6-luna', effort: 'low', parentSession: null, observations: 2,
+        estimatedUsd: expect.any(Number), pricing: { source: 'https://developers.openai.com/api/docs/pricing' } },
+      { session: 'codex:child', parentSession: 'codex:root', observations: 2 },
+    ])
+    expect((await call('codex:root', at)).groups).toEqual([])
+    expect((await call('codex:missing', at + 1)).coverage).toMatchObject({ gaps: expect.arrayContaining(['root_session_not_captured']) })
+    expect(existsSync(join(project, 'historian-exports'))).toBe(false)
+  } finally {
+    rmSync(project, { recursive: true, force: true })
   }
 })

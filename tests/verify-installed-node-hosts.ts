@@ -233,8 +233,11 @@ async function verifyClaude(claude: string, project: string, environment: Record
         await delay(100)
       }
       send({ type: 'user', message: { role: 'user', content: notePrompt } })
-      child.stdin.end()
       while ((await receive()).type !== 'result') { /* drain the tool and model events */ }
+      send({ type: 'user', message: { role: 'user', content: 'Reply with the readiness result for the usage fixture.' } })
+      while ((await receive()).type !== 'result') { /* drain the completed second turn */ }
+      await delay(350)
+      child.stdin.end()
       assert.equal(await closed, 0)
       assert(receivedNote, 'The model fixture did not receive an installed tool result.')
     } catch (error) {
@@ -285,7 +288,10 @@ async function verifyCodex(codex: string, codexInstall: string, project: string,
       { type: 'response.created', response: { id: 'resp_fixture' } },
       { type: 'response.output_item.added', item },
       { type: 'response.output_item.done', item },
-      { type: 'response.completed', response: { id: 'resp_fixture' } },
+      { type: 'response.completed', response: { id: 'resp_fixture', usage: {
+        input_tokens: 11, input_tokens_details: { cached_tokens: 2 },
+        output_tokens: 3, output_tokens_details: { reasoning_tokens: 1 }, total_tokens: 14,
+      } } },
     ]
     sendEvents(response, events)
   }, async base => {
@@ -328,7 +334,7 @@ async function verifyCodex(codex: string, codexInstall: string, project: string,
       await request('config/batchWrite', {
         edits: [{ keyPath: 'hooks.state', mergeStrategy: 'upsert', value: trust }], reloadUserConfig: true,
       })
-      const { thread } = await request('thread/start', { cwd: project, ephemeral: true })
+      const { thread } = await request('thread/start', { cwd: project, ephemeral: false })
       const { turn } = await request('turn/start', {
         threadId: thread.id, input: [{ type: 'text', text: 'Check the installed plugin.', text_elements: [] }],
       })

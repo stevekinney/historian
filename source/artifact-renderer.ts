@@ -147,15 +147,20 @@ const manifestSchema = z.object({
   omissions: z.array(z.string()),
 })
 
-function exportRoot(projectRoot: string) {
-  const path = join(projectRoot, 'historian-exports')
-  mkdirSync(path, { recursive: true })
+function exportRoot(archiveDirectory: string) {
+  const path = join(archiveDirectory, 'exports')
+  mkdirSync(path, { recursive: true, mode: 0o700 })
   if (realpathSync(path) !== path || !lstatSync(path).isDirectory()) throw new ArchiveError('historian_export_path_unavailable')
   return path
 }
 
-export function replayArtifact(projectRoot: string, archiveId: string, id: string) {
-  const destination = join(exportRoot(projectRoot), id)
+export function replayArtifact(archiveDirectory: string, archiveId: string, id: string) {
+  return readArtifact(join(archiveDirectory, 'exports'), archiveId, id)
+}
+
+/** Reads an existing export without creating its directory. */
+export function readArtifact(root: string, archiveId: string, id: string) {
+  const destination = join(root, id)
   try {
     if (realpathSync(destination) !== destination || !lstatSync(destination).isDirectory()) throw new Error()
     const manifestPath = join(destination, 'manifest.json')
@@ -175,7 +180,7 @@ export function replayArtifact(projectRoot: string, archiveId: string, id: strin
 }
 
 /** Publishes a verified, content-addressed directory after writing it under a private staging path. */
-export function writeArtifact(projectRoot: string, archiveId: string, snapshot: ReturnType<typeof artifactSnapshot>) {
+export function writeArtifact(archiveDirectory: string, archiveId: string, snapshot: ReturnType<typeof artifactSnapshot>) {
   const contents = new Map<string, string | Uint8Array>(Object.entries(render(snapshot.data)))
   for (const file of snapshot.files) contents.set(file.name, file.bytes)
   const body = {
@@ -186,9 +191,9 @@ export function writeArtifact(projectRoot: string, archiveId: string, snapshot: 
     files: Object.fromEntries([...contents].map(([name, bytes]) => [name, sha(bytes)])),
   }
   const manifestId = sha(JSON.stringify(body))
-  const root = exportRoot(projectRoot)
+  const root = exportRoot(archiveDirectory)
   const destination = join(root, manifestId)
-  if (existsSync(destination)) return replayArtifact(projectRoot, archiveId, manifestId)
+  if (existsSync(destination)) return replayArtifact(archiveDirectory, archiveId, manifestId)
   const stage = join(root, '.staging-' + randomUUID())
   mkdirSync(stage, { mode: 0o700 })
   try {
@@ -200,7 +205,7 @@ export function writeArtifact(projectRoot: string, archiveId: string, snapshot: 
     } catch (error) {
       if (!existsSync(destination)) throw error
     }
-    return replayArtifact(projectRoot, archiveId, manifestId)
+    return replayArtifact(archiveDirectory, archiveId, manifestId)
   } finally {
     rmSync(stage, { recursive: true, force: true })
   }

@@ -4,7 +4,7 @@ export const maximumCaptureLosses = 128
 
 export type CaptureKind =
   | 'session.start' | 'session.end' | 'session.compact' | 'session.stop'
-  | 'turn.start' | 'turn.complete' | 'session.append' | 'tool.call' | 'agent.spawn'
+  | 'turn.start' | 'turn.complete' | 'usage.sample' | 'session.append' | 'tool.call' | 'agent.spawn'
 
 export type CapturedEvent = {
   kind: CaptureKind
@@ -22,6 +22,10 @@ export type CapturedEvent = {
   outcome?: string
   durationMs?: number
   relatedAgentId?: string
+  model?: string
+  effort?: string
+  provider?: string
+  parentSessionId?: string
   usage?: { input: number; output: number; cacheRead: number; cacheWrite: number }
 }
 

@@ -1,5 +1,7 @@
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { isAbsolute } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
@@ -8,7 +10,9 @@ import { openArchive, operation } from './archive.ts'
 import { artifactInput } from './artifact-snapshot.ts'
 import { registerCodexTimeline } from './codex-timeline.ts'
 import { historyFilters, historySelection, noteMetadata } from './history-lookup.ts'
-import { experimentHistoryInput, processReviewInput } from './process-review.ts'
+import { experimentHistoryInput, processAction, processReviewInput } from './process-review.ts'
+import { usageInput, usageReport } from './usage-report.ts'
+import { archiveFilename, Database } from './archive-storage.ts'
 import { imageByteLimit } from './project-image.ts'
 import { ArchiveError, resolveProject } from './project-identity.ts'
 
@@ -31,8 +35,10 @@ function toolError(code: string) {
 }
 
 /** Starts the local tool server with the selected host's attribution contract. */
-export async function serveHistorian(dataDirectory: string, codex: boolean) {
-  const claudeProjectDirectory = codex ? undefined : z.string().min(1).parse(process.env.CLAUDE_PROJECT_DIR)
+export async function serveHistorian(dataDirectory: string, profile: 'owner' | 'codex' | 'claude') {
+  const codex = profile === 'codex'
+  const owner = profile === 'owner'
+  const claudeProjectDirectory = codex ? undefined : owner ? process.cwd() : z.string().min(1).parse(process.env.CLAUDE_PROJECT_DIR)
   let projectIdentity = claudeProjectDirectory ? resolveProject(claudeProjectDirectory, dataDirectory) : undefined
   let boundTurn: { threadId: string; turnId: string } | undefined
 
@@ -64,16 +70,17 @@ export async function serveHistorian(dataDirectory: string, codex: boolean) {
 
   const server = new McpServer({ name: manifest.name, version: manifest.version })
 
-  function invoke(tool: z.infer<typeof operation>, binding: string | undefined, input: (archive: ReturnType<typeof openArchive>, token: string) => Record<string, unknown>, metadata?: unknown) {
+  async function invoke(tool: z.infer<typeof operation>, binding: string | undefined, input: (archive: ReturnType<typeof openArchive>, token: string) => Record<string, unknown> | Promise<Record<string, unknown>>, metadata?: unknown) {
     try {
       const context = codex ? codexContext(metadata) : undefined
-      if (codex ? !context : !binding) throw new ArchiveError('historian_context_unavailable')
+      if (!owner && (codex ? !context : !binding)) throw new ArchiveError('historian_context_unavailable')
       const current = getProject()
       const archive = openArchive(dataDirectory, current)
       try {
-        const token = context ? archive.bind({ ...context, projectRoot: current.projectRoot, operation: tool }) : binding
+        const token = context ? archive.bind({ ...context, projectRoot: current.projectRoot, operation: tool }) : owner ?
+          archive.bind({ projectRoot: current.projectRoot, sessionId: 'local-owner', toolUseId: randomUUID(), operation: tool }) : binding
         if (!token) throw new ArchiveError('historian_context_unavailable')
-        const { imageContent, ...receipt } = input(archive, token)
+        const { imageContent, ...receipt } = await input(archive, token)
         const media = z.object({ type: z.literal('image'), mimeType: z.string(), data: z.string() }).safeParse(imageContent)
         return { content: [{ type: 'text' as const, text: JSON.stringify(receipt) }, ...(media.success ? [media.data] : [])], structuredContent: receipt }
       } finally {
@@ -87,7 +94,8 @@ export async function serveHistorian(dataDirectory: string, codex: boolean) {
   }
 
   const binding = z.string().uuid().optional().describe('Injected by the Historian Mod')
-  const writeBinding = codex ? {} : { historianBinding: binding }
+  const writeBinding = codex || owner ? {} : { historianBinding: binding }
+  const ownerAttribution = owner ? { actor: 'user', captureMode: 'manual' } as const : {}
   const writeAnnotations = { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
   if (codex) {
     registerCodexTimeline(server, dataDirectory, getProject, metadata => Boolean(codexContext(metadata)))
@@ -119,7 +127,7 @@ export async function serveHistorian(dataDirectory: string, codex: boolean) {
       description: 'Save a cited process retrospective so the owner can browse it and track experiments in Historian. Call only when the user asks to save the review. Proposal finding indexes start at zero.',
       inputSchema: { ...processReviewInput.shape, historianBinding: binding },
     }, ({ historianBinding, ...review }) => invoke('record_process_review', historianBinding,
-      archive => archive.recordProcessReview(historianBinding, processReviewInput.parse(review))))
+      (archive, token) => archive.recordProcessReview(token, processReviewInput.parse(review))))
   }
   server.registerTool('record_note', {
     description: 'Record a short project history note and return its host attribution.',
@@ -131,7 +139,7 @@ export async function serveHistorian(dataDirectory: string, codex: boolean) {
   }, ({ text, ...arguments_ }, extra) => {
     const { historianBinding, ...metadata } = { historianBinding: undefined, ...arguments_ }
     return invoke('record_note', typeof historianBinding === 'string' ? historianBinding : undefined,
-      (archive, token) => archive.record('record_note', token, text, { metadata }), extra._meta)
+      (archive, token) => archive.record('record_note', token, text, { metadata, ...ownerAttribution }), extra._meta)
   })
   server.registerTool('save_image', {
     description: 'Archive an existing project-relative PNG or JPEG, or supply base64 image bytes and return its receipt.',
@@ -147,7 +155,7 @@ export async function serveHistorian(dataDirectory: string, codex: boolean) {
     return invoke('save_image', typeof historianBinding === 'string' ? historianBinding : undefined,
       (archive, token) => {
         if (Boolean(path) === Boolean(data) || Boolean(data) !== Boolean(mimeType)) throw new ArchiveError('historian_invalid_image_input')
-        return archive.record('save_image', token, path ?? data ?? '', { caption, metadata, mimeType })
+        return archive.record('save_image', token, path ?? data ?? '', { caption, metadata, mimeType, ...ownerAttribution })
       }, extra._meta)
   })
   if (!codex) {
@@ -156,24 +164,74 @@ export async function serveHistorian(dataDirectory: string, codex: boolean) {
       annotations: { readOnlyHint: true },
       inputSchema: { ...historyFilters.shape, historianBinding: binding },
     }, ({ historianBinding, ...filters }) => invoke('search_history', historianBinding,
-      archive => archive.read('search_history', historianBinding, filters)))
+      (archive, token) => archive.read('search_history', token, filters)))
     server.registerTool('get_history', {
       description: 'Read a project history record or episode with revisions, attachments and bounded supporting evidence. Pass the same time, session or worktree bounds as scope. Prefix a claim ID with episode: to read its episode.',
       annotations: { readOnlyHint: true },
       inputSchema: { ...historySelection.shape, historianBinding: binding },
     }, ({ historianBinding, ...selection }) => invoke('get_history', historianBinding,
-      archive => archive.read('get_history', historianBinding, selection)))
+      (archive, token) => archive.read('get_history', token, selection)))
     server.registerTool('generate_artifact', {
       description: 'Preview or publish an offline history bundle. Set includeImages explicitly and use snapshot to replay a frozen export.',
-      inputSchema: { ...artifactInput.shape, historianBinding: binding },
-    }, ({ historianBinding, ...selection }) => invoke('generate_artifact', historianBinding,
-      archive => archive.artifact(historianBinding, selection)))
+      inputSchema: { ...artifactInput.shape, historianBinding: binding, open: z.boolean().optional() },
+    }, ({ historianBinding, open, ...selection }) => invoke('generate_artifact', historianBinding,
+      async (archive, token) => {
+        const publication = archive.artifact(token, selection)
+        if (!owner || !open || !('path' in publication)) return publication
+        const index = join(publication.path, 'index.html')
+        const opener = process.platform === 'darwin' ? 'open' : 'xdg-open'
+        const opened = await new Promise<boolean>(resolve => { execFile(opener, [index], error => resolve(!error)) })
+        return { ...publication, index, opened }
+      }))
     server.registerTool('list_process_experiments', {
       description: 'Read saved process experiments, their original success measures, and dated outcome IDs for the current project. Date bounds apply to outcomes, and experiments started before the window carry forward. Topic, session, and worktree match the original review scope.',
       annotations: { readOnlyHint: true },
       inputSchema: { ...experimentHistoryInput.shape, historianBinding: binding },
     }, ({ historianBinding, ...scope }) => invoke('list_process_experiments', historianBinding,
-      archive => archive.read('list_process_experiments', historianBinding, scope)))
+      (archive, token) => archive.read('list_process_experiments', token, scope)))
   }
+  if (owner) {
+    server.registerTool('get_status', {
+      description: 'Read archive capture, model allowances, and the latest captured sessions.',
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    }, () => {
+      try {
+        const archive = openArchive(dataDirectory, getProject())
+        try {
+          const status = { ...archive.status(), claudeCaptureProfile: process.env.HISTORIAN_CAPTURE_MODE ?? 'mod', captureSessions: archive.captureSessions() }
+          return { content: [{ type: 'text', text: JSON.stringify(status) }], structuredContent: status }
+        } finally {
+          archive.close()
+        }
+      } catch { return toolError('historian_storage_error') }
+    })
+    server.registerTool('manage_process_review', {
+      description: 'List or read saved reviews, or save an experiment or outcome when asked.',
+      inputSchema: z.object({ action: processAction }),
+    }, ({ action }) => {
+      try {
+        const archive = openArchive(dataDirectory, getProject())
+        try {
+          const result = archive.pane({ limit: 5, offset: 0 }, false, undefined, action)
+          return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }
+        } finally {
+          archive.close()
+        }
+      } catch (error) { return toolError(error instanceof ArchiveError ? error.message : 'historian_storage_error') }
+    })
+  }
+  server.registerTool('get_usage', {
+    description: 'Read recorded model usage for a project session family and time window.',
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    inputSchema: z.object({ ...usageInput.shape, historianBinding: binding }),
+  }, ({ historianBinding, ...selection }, extra) => {
+    if (!owner) return invoke('get_usage', historianBinding, (archive, token) => archive.read('get_usage', token, selection), extra._meta)
+    try {
+      const identity = getProject()
+      using database = new Database(archiveFilename(dataDirectory, identity.archiveId), true)
+      const result = usageReport(database, identity.archiveId, selection)
+      return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }
+    } catch (error) { return toolError(error instanceof ArchiveError ? error.message : 'historian_storage_error') }
+  })
   await server.connect(new StdioServerTransport())
 }

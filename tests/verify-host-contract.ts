@@ -394,7 +394,8 @@ try {
     assert(result && typeof result.content === 'string', 'Missing export tool receipt')
     return z.object({ path: z.string(), manifestId: z.string() }).parse(JSON.parse(result.content))
   })
-  assert(artifact.path.startsWith(join(projectA, 'historian-exports') + '/'))
+  assert(artifact.path.startsWith(join(data, 'projects', cleared.receipt.archiveId, 'exports') + '/'))
+  assert(!existsSync(join(projectA, 'historian-exports')))
   assert(existsSync(join(artifact.path, 'index.html')))
   assert(existsSync(join(artifact.path, 'media', (cleared.receipt.image?.sha256 ?? '') + '.png')))
   const withoutBun = { ...environment, PATH: '/usr/bin:/bin' }

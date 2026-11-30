@@ -1,5 +1,12 @@
 # Historian release notes
 
+## 0.1.7
+
+- Read a session family's recorded model usage through the `get_usage` MCP tool, including a fresh stdio connection after the session ends.
+- Use `serve owner` for standalone review, recording, and exports. Generate standalone capture hooks with `manage hooks`.
+- Store new offline exports alongside the archive. Existing snapshots can still be reopened from their original worktree.
+- Open the Settings tab to manage capture policy shared by both hosts. Automatic synthesis starts off for new archives.
+
 ## 0.1.6
 
 - Preserve valid Claude Code capture events when another event in the batch is malformed. Retry an unacknowledged write once with the same event IDs.

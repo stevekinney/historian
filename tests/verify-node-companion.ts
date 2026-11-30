@@ -1,3 +1,4 @@
+import { ownerTool } from './owner-tool.ts'
 import assert from 'node:assert/strict'
 import { execFile, spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -144,7 +145,7 @@ async function verifyClaude(claude: string) {
 }
 
 async function sessionHook(provider: 'claude' | 'codex') {
-  const result = await run(process.execPath, [host, 'local', 'hooks', provider], options)
+  const result = await run(process.execPath, [host, 'manage', 'hooks', provider], options)
   return { SessionStart: JSON.parse(result.stdout).hooks.SessionStart }
 }
 
@@ -228,14 +229,11 @@ try {
   console.log('Claude Code and Codex recorded distinct session starts in the same existing archive. ' + JSON.stringify(claudeExpected))
 
   const note = 'Verify an explicit Node archive write.'
-  const input = JSON.stringify({ text: note, retryKey: randomUUID() })
-  const noteArguments = [host, 'local', 'note']
-  const firstNote = spawnSync(process.execPath, noteArguments, { ...options, input, encoding: 'utf8' })
-  const retriedNote = spawnSync(process.execPath, noteArguments, { ...options, input, encoding: 'utf8' })
-  assert.equal(firstNote.status, 0, firstNote.stderr)
-  assert.equal(retriedNote.status, 0, retriedNote.stderr)
-  assert.deepEqual(JSON.parse(firstNote.stdout), JSON.parse(retriedNote.stdout))
-  const noteId = JSON.parse(firstNote.stdout).id
+  const input = { text: note, retryKey: randomUUID() }
+  const firstNote = await ownerTool([process.execPath, host], project, hostEnvironment, 'record_note', input)
+  const retriedNote = await ownerTool([process.execPath, host], project, hostEnvironment, 'record_note', input)
+  assert.deepEqual(firstNote, retriedNote)
+  const noteId = String(firstNote.id)
   assert.equal(recorded.prepare('SELECT note FROM observations WHERE id = ?').get(noteId)?.note, note)
   assert.equal(recorded.prepare('SELECT count(*) AS count FROM observations').get()?.count, claudeExpected.observations + 1)
   console.log('Node also recorded a manual note and returned the same receipt on retry.')

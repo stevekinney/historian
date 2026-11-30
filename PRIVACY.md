@@ -12,7 +12,9 @@ The archive is a SQLite database on the user's machine. Linked Git worktrees sha
 
 Historian keeps the archive on the machine where it runs. Automatic synthesis starts off for new archives. A positive `automaticRequestsPerDay` allowance lets the Claude Code Mod send selected excerpts through Claude's classification and completion APIs to synthesize decisions. Existing archives keep their prior allowance. An explicit request to review history can bring archive evidence into the host conversation, where the host's model and data settings apply.
 
-Historian writes exports locally when requested. Image inclusion is an explicit export choice. Review exported HTML, Markdown, and JSON before sharing them with other people.
+Historian stores observed token counts, model and effort labels, and verified session relationships when the host provides them. Usage reports read the project archive and can run after the host exits. Codex capture reads a bounded local session-file tail and retains normalized usage metadata.
+
+Historian writes requested exports inside the local archive. Image inclusion is an explicit export choice. Review exported HTML, Markdown, and JSON before sharing them with other people.
 
 The Codex desktop timeline reads recent project entries and linked evidence through the local Historian MCP server. Historian sends that data to the panel in MCP result metadata. The model-facing tool result reports the entry count.
 

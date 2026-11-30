@@ -8,10 +8,14 @@ export const captureMode = z.enum(['mod', 'classic', 'codex', 'manual'])
 
 export const captureKind = z.enum([
   'session.start', 'session.end', 'session.compact', 'session.stop',
-  'turn.start', 'turn.complete', 'session.append', 'tool.call', 'agent.spawn',
+  'turn.start', 'turn.complete', 'usage.sample', 'session.append', 'tool.call', 'agent.spawn',
 ])
 const act = z.enum(['user', 'model', 'agent', 'tool', 'host', 'unknown'])
 const usage = z.object({ input: count, output: count, cacheRead: count, cacheWrite: count })
+const usageLabel = z.string().regex(/^[\w.:-]{1,128}$/)
+const usageAttribution = {
+  model: usageLabel.optional(), effort: usageLabel.optional(), provider: usageLabel.optional(), parentSessionId: usageLabel.optional(),
+}
 const outcomes = z.enum([
   'missing_start', 'startup', 'resume', 'clear', 'compact', 'logout', 'prompt_input_exit', 'other',
   'manual', 'auto', 'plugin', 'precompute', 'compacted', 'skipped', 'observed', 'interrupted',
@@ -35,7 +39,7 @@ export const incomingEvidence = context.extend({
   exitCode: z.int32().optional(),
   durationMs: z.number().finite().nonnegative().optional(),
   relatedAgentId: identifier.optional(),
-  usage: usage.optional(),
+  usage: usage.optional(), ...usageAttribution,
 }).transform(event => ({
   ...event,
   text: event.text && excerpt(event.text) || undefined,
@@ -71,7 +75,7 @@ const databaseEvidence = z.object({
   text: z.string().optional(), tool: tool.optional(), path: z.string().optional(),
   outcome: outcomes.optional(), durationMs: z.number().optional(), relatedAgentId: identifier.optional(),
   exitCode: z.int32().optional(),
-  usage: usage.optional(),
+  usage: usage.optional(), ...usageAttribution,
   captureMode: captureMode.optional(),
 })
 

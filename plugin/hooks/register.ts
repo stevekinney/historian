@@ -9,6 +9,7 @@ const toolNames = [
   'mcp__plugin_historian_historian__record_note',
   'mcp__plugin_historian_historian__save_image',
   'mcp__plugin_historian_historian__search_history',
+  'mcp__plugin_historian_historian__get_usage',
   'mcp__plugin_historian_historian__get_history',
   'mcp__plugin_historian_historian__generate_artifact',
   /^mcp__plugin_historian_historian__record_process_review$/,
@@ -16,7 +17,8 @@ const toolNames = [
 ] as const
 const selectedTools = ['Bash', 'Write', 'Edit', 'NotebookEdit'] as const
 type RecordingRequest = { sourceId: string; text: string; projectRoot: string }
-type ActiveTurn = { id: string; projectRoot: string; excluded: boolean; requestText?: string; recordingRequest?: string }
+type ActiveTurn = { id: string; projectRoot: string; excluded: boolean; requestText?: string; recordingRequest?: string;
+  model?: string | null; input?: number; output?: number; cacheRead?: number; cacheWrite?: number }
 
 function recordingRequest(text: string) {
   return text.length <= 2048 && /^(?:please )?(?:record|save|log|capture) (?:this|that|the|a) (?:note|decision|finding|outcome|observation) (?:in|to|with|using) historian(?:: [^\r\n]+|[.!])?$/i.test(text) && excerpt(text) === text
@@ -93,6 +95,24 @@ export const register: Register = (on) => {
     return next(event)
   })
 
+  on('turn.step', async function* ($, event, next) {
+    const result = yield* next(event)
+    const usage = result.usage
+    if (usage || event.agentId) {
+      const origin = await capture.context($.session.id(), $.session.root())
+      const active = origin && activeTurns.get(loopKey(origin.sessionId, event.agentId))
+      if (active?.id === event.turnId && usage) {
+        const model = typeof usage.model === 'string' && /^[\w.:-]{1,128}$/.test(usage.model) ? usage.model : null
+        active.model = active.model === undefined || active.model === model ? model : null
+        active.input = (active.input ?? 0) + usage.input_tokens
+        active.output = (active.output ?? 0) + usage.output_tokens
+        active.cacheRead = (active.cacheRead ?? 0) + (usage.cache_read_input_tokens ?? 0)
+        active.cacheWrite = (active.cacheWrite ?? 0) + (usage.cache_creation_input_tokens ?? 0)
+      }
+    }
+    return result
+  })
+
   on('turn.complete', async ($, event, next) => {
     const origin = await capture.context($.session.id(), $.session.root())
     if (origin) {
@@ -101,11 +121,14 @@ export const register: Register = (on) => {
       if (active?.id === event.turnId) activeTurns.delete(key)
       if (!active?.excluded && next.origin.plugin !== 'historian') {
         const usage = event.usage
+        const model = usage && active?.id === event.turnId && active.input === usage.input_tokens &&
+          active.output === usage.output_tokens && active.cacheRead === (usage.cache_read_input_tokens ?? 0) &&
+          active.cacheWrite === (usage.cache_creation_input_tokens ?? 0) ? active.model ?? undefined : undefined
         capture.enqueue(origin, {
           kind: 'turn.complete', sourceId: event.turnId, turnId: event.turnId, agentId: event.agentId,
           actor: event.agentId ? 'agent' : 'model', text: excerpt(event.answer), durationMs: event.durationMs,
           outcome: event.reason === 'answer' ? 'completed' : event.reason === 'refusal' ? 'refused' : event.reason,
-          usage: usage ? {
+          model, provider: usage ? 'anthropic' : undefined, usage: usage ? {
             input: usage.input_tokens, output: usage.output_tokens,
             cacheRead: usage.cache_read_input_tokens ?? 0, cacheWrite: usage.cache_creation_input_tokens ?? 0,
           } : undefined,

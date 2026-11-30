@@ -4,7 +4,14 @@ import { captureEnvelope, captureLoss, incomingEvidence, type IncomingEvidence }
 import type { CaptureLoss } from '../plugin/hooks/capture-policy.ts'
 import { resolveProject } from './project-identity.ts'
 import { readEnvelope } from './read-envelope.ts'
+import { codexUsage } from './codex-usage.ts'
+import { z } from 'zod'
 import { captureEnabled, fallbackEvidence, fallbackHosts } from './fallback-capture.ts'
+
+const usageHook = z.object({
+  hook_event_name: z.literal('Stop'), transcript_path: z.string(), cwd: z.string(),
+  session_id: z.string(), turn_id: z.string(),
+})
 
 type CaptureGroup = { events: IncomingEvidence[]; dropped: number; losses: CaptureLoss[] }
 
@@ -20,7 +27,9 @@ export async function runCapture(args: string[]) {
     if (!captureEnabled(host)) process.exit(0)
     const input = await readEnvelope(524_288)
     const event = host === 'mod' ? undefined : fallbackEvidence(host, input)
-    const batch = host === 'mod' ? captureEnvelope.parse(input) : { events: event ? [event] : [], gaps: [], losses: [] }
+    const hook = host === 'codex' ? usageHook.safeParse(input).data : undefined
+    const usage = hook ? codexUsage(hook.transcript_path, hook.cwd, hook.session_id, hook.turn_id) : []
+    const batch = host === 'mod' ? captureEnvelope.parse(input) : { events: event ? [event, ...usage] : usage, gaps: [], losses: [] }
     const projects = new Map<string, CaptureGroup>()
     function group(root: string) {
       const project = projects.get(root)

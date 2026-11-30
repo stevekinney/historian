@@ -1,3 +1,4 @@
+import { ownerTool } from './owner-tool.ts'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -183,7 +184,7 @@ try {
       assert.deepEqual(readdirSync(join(installPath, 'dist')).sort(), expectedFiles)
       assert(!existsSync(join(installPath, 'node_modules')))
       assert(!readFileSync(join(installPath, 'dist/historian.mjs'), 'utf8').includes('bun:sqlite'))
-      const generated = JSON.parse(run([launcher, 'local', 'hooks', host]))
+      const generated = JSON.parse(run([launcher, 'manage', 'hooks', host]))
       assert.match(generated.hooks.SessionStart[0].hooks[0].command, /historian\.mjs' 'capture' 'hook'/)
       const missing = Bun.spawnSync([launcher, 'runtime'], { env: { ...environment, PATH: fixture } })
       assert.equal(missing.exitCode, 1)
@@ -194,7 +195,7 @@ try {
       assert(existsSync(join(installPath, 'dist/bun-LICENSE.md')))
     }
     assert.deepEqual(JSON.parse(run([launcher, 'runtime'])), platform)
-    const status = JSON.parse(run([launcher, 'local', 'status']))
+    const status = JSON.parse(run([launcher, 'manage', 'status']))
     assert.equal(status.observations, observationsBeforeInstall)
     if (host === 'claude') {
       const config = z.object({ historian: z.object({ command: z.string(), args: z.array(z.string()) }) })
@@ -230,11 +231,11 @@ try {
     const openingReceipt = z.object({ id: z.uuid(), archiveId: z.string(), commit: z.null() })
     let opening: z.infer<typeof openingReceipt> | undefined
     if (!baselineSessions) {
-      opening = openingReceipt.parse(JSON.parse(run([join(claudeInstall, 'dist/historian'), 'local', 'note'], openingRequest)))
+      opening = openingReceipt.parse(await ownerTool([join(claudeInstall, 'dist/historian')], project, environment, 'record_note', openingRequest))
       run(['git', 'init', '-q'])
       run(['git', '-c', 'user.name=Historian', '-c', 'user.email=historian@example.invalid',
         'commit', '--allow-empty', '-m', 'Initialize install fixture'])
-      const retry = JSON.parse(run([join(codexInstall, 'dist/historian'), 'local', 'note'], openingRequest))
+      const retry = await ownerTool([join(codexInstall, 'dist/historian')], project, environment, 'record_note', openingRequest)
       assert.deepEqual(openingReceipt.parse(retry), opening)
       observationsBeforeInstall++
     }
@@ -293,10 +294,28 @@ try {
       database.close();
     `, join(archives, claudeNote.receipt.archiveId, 'history.sqlite'), image.sha256]).trim()
     assert.equal(storedDigest, image.sha256)
-    const decision = z.object({ id: z.string() }).parse(JSON.parse(run([join(codexInstall, 'dist/historian'), 'local', 'note'], {
+    const decision = z.object({ id: z.string() }).parse(await ownerTool([join(codexInstall, 'dist/historian')], project, environment, 'record_note', {
       text: 'Keep the timeline in the shared archive.', kind: 'decision', evidenceIds: [claudeNote.receipt.id],
-    })))
+    }))
     await verifyInstalledTimeline(codexInstall, project, environment, decision.id, claudeNote.receipt.id)
+    const reportInput = { from: 0, to: Date.now() + 1 }
+    const claudeUsage = await ownerTool([join(claudeInstall, 'dist/historian')], project, environment, 'get_usage',
+      { ...reportInput, session: sessions.claude })
+    const codexUsage = await ownerTool([join(codexInstall, 'dist/historian')], project, environment, 'get_usage',
+      { ...reportInput, session: codexStart.receipt.sessionId })
+    assert.equal(claudeUsage.archiveId, claudeNote.receipt.archiveId)
+    assert.equal(codexUsage.archiveId, claudeNote.receipt.archiveId)
+    const counts = z.object({ input: z.number().positive(), cacheRead: z.number().nonnegative(), output: z.number().positive() })
+    counts.parse(claudeUsage.totals)
+    assert.deepEqual(counts.parse(codexUsage.totals), { input: 27, cacheRead: 6, output: 9 })
+    const artifact = await ownerTool([join(codexInstall, 'dist/historian')], project, environment, 'generate_artifact', {})
+    assert.equal(String(artifact.path).startsWith(join(data, 'projects', claudeNote.receipt.archiveId, 'exports') + '/'), true)
+    assert(!existsSync(join(project, 'historian-exports')))
+    const reopened = await ownerTool([join(claudeInstall, 'dist/historian')], project, environment, 'generate_artifact',
+      { snapshot: artifact.manifestId })
+    assert.equal(reopened.path, artifact.path)
+    console.log('Fresh owner stdio read both installed hosts after exit and reopened an archive-owned export.')
+
     const verificationCall = {
       cwd: project, session_id: 'installed-verification', hook_event_name: 'PostToolUse',
       tool_name: 'Bash', tool_use_id: 'verification-call', tool_response: { exit_code: 0 },

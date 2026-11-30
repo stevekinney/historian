@@ -15,8 +15,8 @@ const exitCode = z.int32()
 const headerBytes = 256 * 1024
 const tailBytes = 1024 * 1024
 
-/** Reads only the matching terminal execution metadata from an active local Codex session. */
-export function codexExecutionExit(path: string, threadId: string, turnId: string, callId: string,
+/** Reads a verified header and complete lines from a bounded tail. */
+export function codexTranscript(path: string, threadId: string,
   codexDirectory = process.env.CODEX_HOME ?? join(homedir(), '.codex')) {
   if (!isAbsolute(path) || !basename(path).startsWith('rollout-') ||
       !basename(path).endsWith('-' + threadId + '.jsonl')) return
@@ -34,7 +34,8 @@ export function codexExecutionExit(path: string, threadId: string, turnId: strin
     const header = Buffer.alloc(Math.min(stat.size, headerBytes))
     const firstLineEnd = header.subarray(0, readSync(file, header, 0, header.length, 0)).indexOf(10)
     if (firstLineEnd < 0) return
-    const metadata = sessionMetadata.safeParse(JSON.parse(header.toString('utf8', 0, firstLineEnd))).data
+    const first = JSON.parse(header.toString('utf8', 0, firstLineEnd))
+    const metadata = sessionMetadata.safeParse(first).data
     if (metadata?.payload.id !== threadId) return
 
     const start = Math.max(0, stat.size - tailBytes)
@@ -42,6 +43,20 @@ export function codexExecutionExit(path: string, threadId: string, turnId: strin
     const lines = tail.toString('utf8', 0, readSync(file, tail, 0, tail.length, start)).split('\n')
     lines.pop() // Ignore an append still in progress.
     if (start > 0) lines.shift()
+    return { first, lines, truncated: start > 0 }
+  } catch {
+    return undefined
+  } finally {
+    if (file !== undefined) closeSync(file)
+  }
+}
+
+/** Reads only the matching terminal execution metadata from an active local Codex session. */
+export function codexExecutionExit(path: string, threadId: string, turnId: string, callId: string, codexDirectory?: string) {
+  const transcript = codexTranscript(path, threadId, codexDirectory)
+  if (!transcript) return
+  try {
+    const { lines } = transcript
     let result: number | undefined
     let matched = false
     for (const line of lines) {
@@ -56,7 +71,5 @@ export function codexExecutionExit(path: string, threadId: string, turnId: strin
     return result
   } catch {
     return undefined
-  } finally {
-    if (file !== undefined) closeSync(file)
   }
 }

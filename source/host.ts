@@ -9,7 +9,7 @@ import { processAction } from './process-review.ts'
 import { ArchiveError, resolveProject } from './project-identity.ts'
 import { captureEnabled } from './fallback-capture.ts'
 import { captureSettingsAction } from './capture-record.ts'
-import { localCommand } from './local.ts'
+import { hookConfiguration } from './hook-configuration.ts'
 
 process.umask(0o077)
 const dataDirectory = process.env.HISTORIAN_DATA_DIRECTORY ?? join(homedir(), '.local', 'share', 'historian')
@@ -73,18 +73,16 @@ if (process.argv[2] === 'runtime') {
   }
 } else if (process.argv[2] === 'serve') {
   const { serveHistorian } = await import('./mcp.ts')
-  await serveHistorian(dataDirectory, process.argv[3] === 'codex')
-} else if (process.argv[2] === 'local') {
-  try {
-    console.log(JSON.stringify(await localCommand(dataDirectory, process.argv.slice(3)), null, 2))
-  } catch (error) {
-    console.error(error instanceof ArchiveError ? error.message : 'historian_local_command_failed')
-    process.exitCode = 1
-  }
+  const profile = z.enum(['owner', 'codex', 'claude']).parse(process.argv[3] ?? 'claude')
+  await serveHistorian(dataDirectory, profile)
 } else if (process.argv[2] === 'manage') {
   const [command, confirmation] = process.argv.slice(3)
+  if (command === 'hooks') {
+    console.log(JSON.stringify(hookConfiguration(confirmation), null, 2))
+    process.exit(0)
+  }
   if (command !== 'status' && command !== 'history' && command !== 'decisions' && command !== 'pause' && command !== 'resume' && command !== 'purge' && command !== 'configure' && command !== 'correct' && command !== 'authorize-synthesis') {
-    throw new Error('Expected status, history, decisions, pause, resume, configure <json>, correct <record-id>, authorize-synthesis <requests>, or purge <archive-id>')
+    throw new Error('Expected hooks, status, history, decisions, pause, resume, configure <json>, correct <record-id>, authorize-synthesis <requests>, or purge <archive-id>')
   }
   const archive = openArchive(dataDirectory, resolveProject(process.cwd(), dataDirectory))
   try {
@@ -105,7 +103,7 @@ if (process.argv[2] === 'runtime') {
     archive.close()
   }
 } else {
-  throw new Error('Expected bind, pane, serve, synthesize, local, or manage')
+  throw new Error('Expected bind, capture, pane, serve, synthesize, or manage')
 }
 
 function confirmDecimalRequests(value: string | undefined) {
