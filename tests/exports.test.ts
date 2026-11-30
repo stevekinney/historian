@@ -49,6 +49,7 @@ test('episode lookup and exports join cross-session decisions only through inclu
   const archive = openArchive(join(projectRoot, 'archive'), resolveProject(projectRoot))
   const token = z.object({ token: z.uuid() })
   try {
+    archive.configure({ automaticRequestsPerDay: 20 })
     function decide(sessionId: string, text: string, key: string, shared?: { evidenceId: string; quote: string }) {
       const binding = archive.bind({ projectRoot, sessionId, toolUseId: key, operation: 'record_note' })
       const record = archive.record('record_note', binding, text, { metadata: { evidenceIds: shared ? [shared.evidenceId] : [] } })
@@ -190,6 +191,7 @@ test('an export preserves proposal, trial, adoption, reversal, abandonment, and 
     ['revisit', 'revisited', 'We reopened the SQLite evaluation without approving a new choice.'],
   ] as const
   try {
+    archive.configure({ automaticRequestsPerDay: 2 })
     const captures: IncomingEvidence[] = events.map(([key, _status, text], index) => ({
       ...context, kind: key === 'revisit' ? 'turn.complete' : 'session.append', sourceId: key,
       observedAt: start + index, sequence: index + 1, text, path: undefined,

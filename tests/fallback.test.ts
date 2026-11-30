@@ -12,6 +12,59 @@ import { resolveProject } from '../source/project-identity'
 const host = resolve('source/host.ts')
 const writer = resolve('source/capture-writer.ts')
 
+test('pane settings govern Claude Mod and Codex capture in the same archive', () => {
+  const projectRoot = realpathSync(mkdtempSync(join(tmpdir(), 'historian-policy-')))
+  const data = join(projectRoot, 'data')
+  const environment = { ...process.env, HISTORIAN_DATA_DIRECTORY: data, HISTORIAN_CAPTURE_MODE: 'mod' }
+  function run(args: string[], input?: unknown) {
+    const result = Bun.spawnSync([process.execPath, host, ...args], {
+      cwd: projectRoot, env: environment, stdin: input === undefined ? 'ignore' : Buffer.from(JSON.stringify(input)),
+    })
+    return { exitCode: result.exitCode, output: result.stdout.toString(), error: result.stderr.toString() }
+  }
+  function read(args: string[], input?: unknown) {
+    const result = run(args, input)
+    expect(result.exitCode, result.error).toBe(0)
+    return result.output ? JSON.parse(result.output) : undefined
+  }
+  function capture(tag: string) {
+    read(['capture'], { events: [
+      { kind: 'turn.complete', projectRoot, sessionId: 'claude', sourceId: tag, observedAt: 1, sequence: 1, actor: 'model', outcome: 'completed', text: 'Claude evidence' },
+      { kind: 'tool.call', projectRoot, sessionId: 'claude', sourceId: tag, observedAt: 1, sequence: 2, actor: 'tool', tool: 'Edit', path: 'private/note.md' },
+    ] })
+    const hook = { cwd: projectRoot, session_id: 'codex-host', turn_id: tag, tool_use_id: tag }
+    read(['capture', 'hook', 'codex'], { ...hook, hook_event_name: 'UserPromptSubmit', prompt: 'Codex evidence' })
+    read(['capture', 'hook', 'codex'], { ...hook, hook_event_name: 'PostToolUse', tool_name: 'Edit', tool_input: { file_path: 'private/note.md' } })
+  }
+  try {
+    const request = { projectRoot, decisionsOnly: false, filters: { offset: 0, limit: 5 } }
+    const initial = read(['pane'], { ...request, settings: { action: 'read' } })
+    expect(initial.policy).toMatchObject({ automaticRequestsPerDay: 0, excludedPaths: [] })
+    expect(read(['synthesize'], { projectRoot, command: { action: 'acquire' } })).toEqual({ state: 'budget' })
+    const policy = { excerptBytes: 5, excludedPaths: ['private'] }
+    const configure = { ...request, settings: { action: 'configure', policy } }
+    expect(run(['pane'], configure).exitCode).toBe(1)
+    expect(run(['pane'], { ...configure, archiveId: 'wrong-archive' }).exitCode).toBe(1)
+    const pane = (settings: object) => read(['pane'], { ...request, archiveId: initial.archiveId, settings })
+    expect(pane(configure.settings).policy).toMatchObject({ ...policy, automaticRequestsPerDay: 0 })
+    expect(pane({ action: 'pause', paused: true }).coverage.paused).toBe(true)
+    capture('paused-turn')
+    expect(read(['local', 'status'])).toMatchObject({ archiveId: initial.archiveId, paused: true, observations: 0 })
+    expect(pane({ action: 'pause', paused: false }).coverage.paused).toBe(false)
+    capture('recorded-turn')
+    expect(read(['manage', 'history']).map((row: { receipt: object }) => row.receipt)).toMatchObject([
+      { sessionId: 'claude', text: 'Claud' }, { sessionId: 'codex:codex-host', text: 'Codex' },
+    ])
+    expect(read(['synthesize'], { projectRoot, command: { action: 'acquire' } })).toEqual({ state: 'budget' })
+    expect(pane({ action: 'configure', policy: { automaticRequestsPerDay: 2 } }).policy)
+      .toMatchObject({ ...policy, automaticRequestsPerDay: 2 })
+    expect(read(['local', 'status'])).toMatchObject({ archiveId: initial.archiveId, capture: { ...policy, automaticRequestsPerDay: 2 } })
+    expect(read(['synthesize'], { projectRoot, command: { action: 'acquire' } })).toMatchObject({ state: 'classify' })
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
 test('Codex execution outcomes require one terminal event with the exact thread, turn, and call IDs', () => {
   const fixture = realpathSync(mkdtempSync(join(tmpdir(), 'historian-codex-exit-')))
   const codexDirectory = join(fixture, 'codex')

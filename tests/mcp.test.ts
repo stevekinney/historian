@@ -160,6 +160,7 @@ test('an open Claude MCP connection retains evidence and accepts Codex writes af
 
 test('stdio paginates search and reopens frozen exports and cited episodes', () =>
   withStdio(async ({ archive, foreign, binding, call }) => {
+    archive.configure({ automaticRequestsPerDay: 2 })
     const request = { text: 'Pick SQLite for offline history.' }
     const recordedAt = Date.now() - 1
     const first = archive.record('record_note', binding('record_note'), request.text, { now: recordedAt })
@@ -281,6 +282,7 @@ test('re-extracting the same cited assertion honors its owner correction across 
   const correction = 'SQLite is only approved for offline test history.'
   const token = z.object({ token: z.uuid() })
   try {
+    archive.configure({ automaticRequestsPerDay: 4 })
     const original = archive.record('record_note', binding('record_note'), text)
     const old = { key: 'offline', topic: 'Storage', statement: 'SQLite was approved for offline history.', status: 'adopted',
       attribution: 'model', confidence: 'explicit', evidence: [{ evidenceId: original.id, quote: 'We chose SQLite for offline history.' }],

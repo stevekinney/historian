@@ -97,7 +97,15 @@ export const captureSettings = z.strictObject({
   automaticRequestsPerDay: z.number().int().min(0).max(1000).optional(),
 })
 
-export const defaultCaptureSettings = { excerptBytes: maximumExcerptBytes, excludedPaths: [] as string[], automaticRequestsPerDay: 20 }
+export const legacyCaptureDefaults = { excerptBytes: maximumExcerptBytes, excludedPaths: [] as string[], automaticRequestsPerDay: 20 }
+
+export const captureSettingsAction = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('read') }),
+  z.strictObject({ action: z.literal('configure'), policy: captureSettings }),
+  z.strictObject({ action: z.literal('pause'), paused: z.boolean() }),
+])
+
+export type CaptureSettingsAction = z.infer<typeof captureSettingsAction>
 
 /** Applies archive-local exclusions before storage or a model request. */
 export function projectExcerpt(value: string, excludedPaths: readonly string[], limit?: number) {

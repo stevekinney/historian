@@ -6,6 +6,56 @@ const historyPane = {
   props: { title: 'Historian', isFocused: true, bodyColumns: 60, placement: 'inline', scroll: { offset: 0, bodyRows: 20 }, view: {} },
 } as const
 
+test('settings show the shared policy and send only the edited field to the open archive', async ($, on) => {
+  const clock = mock.clock(on)
+  const writes: object[] = []
+  let paused = false
+  let policy = { excludedPaths: [] as string[], excerptBytes: 2048, automaticRequestsPerDay: 0 }
+  on('session.root', () => ({ value: '/project' }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('process.run', (_api, event) => {
+    const input = JSON.parse(event.init?.stdin ?? '')
+    if (input.settings && input.settings.action !== 'read') {
+      expect(input.archiveId).toBe('settings-archive')
+      writes.push(input.settings)
+      if (input.settings.action === 'pause') paused = input.settings.paused
+      else policy = { ...policy, ...input.settings.policy }
+    }
+    const coverage = { paused, lost: 0, pending: 0, lastWrite: null, observations: 0 }
+    const result = input.settings ? { policy, automaticSynthesisAvailable: true } : { entries: [], nextOffset: null }
+    return { value: { exitCode: 0, stdout: JSON.stringify({ ...result, coverage, archiveId: 'settings-archive' }),
+      stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  await $.command.run({ command: 'historian:open', args: '', origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 100 } })
+  const ui = await $.ui.mount(historyPane)
+  await clock.advance(1)
+  await ui.press({ key: 'Settings' })
+  expect(await ui.find({ type: 'Text', text: 'Automatic synthesis · Off' })).toBeDefined()
+  await ui.press({ key: 'toggle-capture' })
+  expect(await ui.find({ type: 'Text', text: /^Paused ·/ })).toBeDefined()
+  await ui.press({ key: 'edit-exclusions' })
+  await ui.input({ key: 'edit-setting', text: '../outside' })
+  expect(await ui.find({ type: 'Text', text: /valid project-relative paths/ })).toBeDefined()
+  expect(writes).toHaveLength(1)
+  await ui.input({ key: 'edit-setting', text: 'private\nnotes/drafts' })
+  await ui.press({ key: 'edit-excerpt' })
+  await ui.input({ key: 'edit-setting', text: '0' })
+  expect(await ui.find({ type: 'Text', text: 'Captured text · Metadata only' })).toBeDefined()
+  await ui.press({ key: 'edit-synthesis' })
+  await ui.input({ key: 'edit-setting', text: '3' })
+  expect(await ui.find({ type: 'Text', text: 'Automatic synthesis · 3 requests per day' })).toBeDefined()
+  await ui.press({ key: 'toggle-capture' })
+  expect(writes).toEqual([
+    { action: 'pause', paused: true },
+    { action: 'configure', policy: { excludedPaths: ['private', 'notes/drafts'] } },
+    { action: 'configure', policy: { excerptBytes: 0 } },
+    { action: 'configure', policy: { automaticRequestsPerDay: 3 } },
+    { action: 'pause', paused: false },
+  ])
+  await ui.unmount()
+})
+
 test('the history pane shares filters and returns from evidence to the same page', async ($, on) => {
   let project = '/project'
   const clock = mock.clock(on)

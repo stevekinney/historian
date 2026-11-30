@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import type { ProjectIdentity } from './project-identity.ts'
-import { capturedReceiptSchema, captureSettings, defaultCaptureSettings, projectExcerpt, type IncomingEvidence } from './capture-record.ts'
+import { capturedReceiptSchema, captureSettings, legacyCaptureDefaults, projectExcerpt, type IncomingEvidence } from './capture-record.ts'
 import type { CaptureLoss } from '../plugin/hooks/capture-policy.ts'
 
 const busyTimeoutMs = 2500
@@ -115,7 +115,8 @@ export function openArchiveDatabase(dataDirectory: string, archiveId: string) {
         CREATE TABLE IF NOT EXISTS capture_settings (
           id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL
         );
-        INSERT OR IGNORE INTO capture_settings VALUES (1, '{}');
+        -- Persist the new archive's opt-in policy so old settings can retain their effective allowance.
+        INSERT OR IGNORE INTO capture_settings VALUES (1, '{"automaticRequestsPerDay":0}');
         CREATE TABLE IF NOT EXISTS capture_health (
           id INTEGER PRIMARY KEY CHECK (id = 1), lost INTEGER NOT NULL DEFAULT 0,
           last_failure_at INTEGER
@@ -168,7 +169,7 @@ export function openArchiveDatabase(dataDirectory: string, archiveId: string) {
 
 export function readCaptureSettings(database: Database) {
   const row = database.query<{ value: string }, []>('SELECT value FROM capture_settings WHERE id = 1').get()
-  return { ...defaultCaptureSettings, ...captureSettings.parse(JSON.parse(row?.value ?? '{}')) }
+  return { ...legacyCaptureDefaults, ...captureSettings.parse(JSON.parse(row?.value ?? '{}')) }
 }
 
 export function writeCapture(database: Database, identity: ProjectIdentity, events: IncomingEvidence[], dropped = 0, now = Date.now(), losses: CaptureLoss[] = []) {

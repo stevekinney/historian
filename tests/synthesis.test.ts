@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { z } from 'zod'
 import { openArchive } from '../source/archive'
+import { archiveFilename, Database } from '../source/archive-storage'
 import { captureBatch } from '../source/capture-record'
 import { resolveProject } from '../source/project-identity'
 import { createSynthesisWorker } from '../plugin/hooks/synthesis-worker'
@@ -26,6 +27,23 @@ function submit(archive: ReturnType<typeof openArchive>, project: string) {
   const token = archive.bind({ projectRoot: project, sessionId: 'session', toolUseId: 'note', operation: 'record_note' })
   return archive.record('record_note', token, 'We chose SQLite because the archive travels.')
 }
+
+test('archives initialized by the previous release keep their effective synthesis allowance', () =>
+  withArchive((archive, project) => {
+    const data = join(project, 'private')
+    using database = new Database(archiveFilename(data, archive.status().archiveId))
+    for (const [stored, expected] of [
+      [{}, 20], [{ excerptBytes: 512 }, 20], [{ automaticRequestsPerDay: 4 }, 4], [{ automaticRequestsPerDay: 0 }, 0],
+    ] as const) {
+      database.run('UPDATE capture_settings SET value = ? WHERE id = 1', [JSON.stringify(stored)])
+      const reopened = openArchive(data, resolveProject(project))
+      try {
+        expect(reopened.status().capture.automaticRequestsPerDay).toBe(expected)
+      } finally {
+        reopened.close()
+      }
+    }
+  }))
 
 test('reserves each request separately, resumes extraction across midnight, and rejects stale commits', () =>
   withArchive((archive, project) => {
@@ -77,7 +95,7 @@ test('expired reservations remain charged and validation failure has a safe stat
 
 test('model output cannot reintroduce an excluded project path even when its quotation is valid', () =>
   withArchive((archive, project) => {
-    archive.configure({ excludedPaths: ['private[fixture]'] })
+    archive.configure({ excludedPaths: ['private[fixture]'], automaticRequestsPerDay: 2 })
     const receipt = submit(archive, project)
     const leased = stage.parse(archive.synthesize({ action: 'acquire' }, date))
     const extraction = stage.parse(archive.synthesize({ action: 'classify', token: leased.token, label: 'decision activity' }, date))
@@ -140,6 +158,7 @@ test('owner authorization resumes a deferred completion without a second classif
 
 test('the worker forwards only archive-approved prompts and persists its completion', () =>
   withArchive(async (archive, project) => {
+    archive.configure({ automaticRequestsPerDay: 2 })
     const receipt = submit(archive, project)
     await createSynthesisWorker()(
       async () => project,
@@ -172,6 +191,7 @@ test.each([
   ['routine work', 'routine work', null, 1],
 ] as const)('keeps evidence when synthesis reports %s', (scenario, classification, failure, requests) =>
   withArchive(async (archive, project) => {
+    archive.configure({ automaticRequestsPerDay: requests })
     const text = 'The test run ended before producing a result.'
     const events = captureBatch.parse({ events: [{
       projectRoot: project, sessionId: 'session', sourceId: 'turn', turnId: 'turn', kind: 'turn.complete',

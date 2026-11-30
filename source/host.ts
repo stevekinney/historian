@@ -8,6 +8,7 @@ import { readEnvelope } from './read-envelope.ts'
 import { processAction } from './process-review.ts'
 import { ArchiveError, resolveProject } from './project-identity.ts'
 import { captureEnabled } from './fallback-capture.ts'
+import { captureSettingsAction } from './capture-record.ts'
 import { localCommand } from './local.ts'
 
 process.umask(0o077)
@@ -49,16 +50,20 @@ if (process.argv[2] === 'runtime') {
     const input = z.object({
       projectRoot: z.string().min(1), filters: historyFilters, decisionsOnly: z.boolean(),
       recordId: recordReference.optional(), archiveId: z.string().optional(), process: processAction.optional(),
-    }).parse(await readEnvelope(16_384))
+      settings: captureSettingsAction.optional(),
+    }).parse(await readEnvelope(32_768))
     const identity = resolveProject(input.projectRoot, dataDirectory)
+    const changesSettings = input.settings && input.settings.action !== 'read'
     if (input.archiveId && input.archiveId !== identity.archiveId ||
-        ((input.process?.action === 'experiment' || input.process?.action === 'outcome') && !input.archiveId)) {
+        ((changesSettings || input.process?.action === 'experiment' || input.process?.action === 'outcome') && !input.archiveId) ||
+        (input.settings && (input.recordId || input.process))) {
       throw new ArchiveError('historian_context_unavailable')
     }
     const archive = openArchive(dataDirectory, identity)
     try {
-      console.log(JSON.stringify(archive.pane({ ...input.filters, limit: Math.min(input.filters.limit, 5) },
-        input.decisionsOnly, input.recordId, input.process)))
+      const result = archive.pane({ ...input.filters, limit: Math.min(input.filters.limit, 5) },
+        input.decisionsOnly, input.recordId, input.process, input.settings)
+      console.log(JSON.stringify(input.settings ? { ...result, automaticSynthesisAvailable: captureEnabled('mod') } : result))
     } finally {
       archive.close()
     }

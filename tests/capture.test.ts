@@ -224,7 +224,7 @@ test('a capture fixture keeps excluded input out of storage, diagnostics, model 
   const identity = resolveProject(projectRoot)
   const archive = openArchive(data, identity)
   try {
-    archive.configure({ excludedPaths: ['private-work'], excerptBytes: 1024 })
+    archive.configure({ excludedPaths: ['private-work'], excerptBytes: 1024, automaticRequestsPerDay: 2 })
     const secrets = ['fixture-api-secret', 'fixture-url-password', 'fixture-pem-secret', 'fixture-private-file', 'fixture-raw-stdout', 'fixture-thinking', 'fixture-large-tail']
     const context = { projectRoot, sessionId: 'privacy-session', observedAt: Date.now(), turnId: 'main-turn', agentId: 'subagent-1' }
     const visible = 'We chose SQLite for portable history.'

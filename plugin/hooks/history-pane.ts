@@ -1,8 +1,9 @@
 import type { Register } from 'claude-code'
+import { evidencePath, maximumExcerptBytes } from './capture-policy'
 
 const pane = 'historian-history'
 const pageSize = 5
-const views = ['Narrative', 'Decisions', 'Timeline', 'Process Review'] as const
+const views = ['Narrative', 'Decisions', 'Timeline', 'Process Review', 'Settings'] as const
 type View = typeof views[number]
 const fields = { query: 'Search', topic: 'Topic', worktree: 'Worktree path', session: 'Session ID', from: 'From date', to: 'Through date' }
 type Field = keyof typeof fields
@@ -28,8 +29,12 @@ type Review = {
     outcomes: { id: string; at: number; text: string }[] }[]
 }
 type ProcessWrite = ({ action: 'experiment' } & Proposal | { action: 'outcome'; experimentId: string; text: string }) & { id: string }
+type Policy = { excerptBytes: number; excludedPaths: string[]; automaticRequestsPerDay: number }
+type SettingsWrite = { action: 'configure'; policy: Partial<Policy> } | { action: 'pause'; paused: boolean }
+const settingLabels = { excludedPaths: 'Excluded paths', excerptBytes: 'Excerpt limit in bytes', automaticRequestsPerDay: 'Daily automatic request limit' }
 type Response = { archiveId: string; coverage: Coverage } &
   ({ entries: Entry[]; nextOffset: number | null } | { record: Evidence } | { review: Review } |
+    { policy: Policy; automaticSynthesisAvailable: boolean } |
     { reviews: { id: string; label: string; at: number; findings: number }[]; nextOffset: number | null })
 
 const dateLabel = (at: number) => new Date(at).toISOString().slice(0, 10)
@@ -52,6 +57,7 @@ export function registerHistoryPane(on: Parameters<Register>[0]) {
   let filters: Filters = {}
   let offset = 0
   let editing: Field | 'choose' | undefined
+  let editingSetting: keyof Policy | undefined
   let stack: (Evidence & { returnKey?: string })[] = []
   let page: Exclude<Response, { record: Evidence }> | undefined
   let reviewId: string | undefined
@@ -71,6 +77,7 @@ export function registerHistoryPane(on: Parameters<Register>[0]) {
     page = undefined
     stack = []
     editing = undefined
+    editingSetting = undefined
     reviewId = undefined
     draft = undefined
     offset = 0
@@ -96,25 +103,28 @@ export function registerHistoryPane(on: Parameters<Register>[0]) {
       busy = false
       page = undefined
       stack = []
+      editingSetting = undefined
       return Text({ children: ['Project changed. Run /historian:open to load this project.'] })
     }
 
-    async function load(recordId?: string, returnKey = recordId, write?: ProcessWrite) {
+    async function load(recordId?: string, returnKey = recordId, write?: ProcessWrite, settingsWrite?: SettingsWrite) {
+      if (settingsWrite && (busy || view !== 'Settings' || !page || !('policy' in page))) return
       const generation = ++request
       busy = true
       error = ''
       await redraw()
       try {
-        if (await $.session.root() !== project) return
+        if (generation !== request || await $.session.root() !== project || generation !== request) return
         const review = page && 'review' in page ? page.review : undefined
         const process = recordId || view !== 'Process Review' ? undefined : write ? { ...write, reviewId } :
           reviewId ? { action: 'read', reviewId } : { action: 'list', offset }
-        const selection = view === 'Process Review' ? recordId ? review?.scope : {} :
+        const settings = view === 'Settings' ? settingsWrite ?? { action: 'read' } : undefined
+        const selection = view === 'Settings' ? {} : view === 'Process Review' ? recordId ? review?.scope : {} :
           { ...filters, from: dateFilter(filters.from), to: dateFilter(filters.to, true) }
         const response = await $.process.run([$.plugin.root + '/dist/historian', 'pane'], {
           stdin: JSON.stringify({ projectRoot: project, decisionsOnly: view === 'Decisions',
-            filters: { ...selection, offset, limit: pageSize }, process,
-            recordId, archiveId: recordId || write ? page?.archiveId : undefined }),
+            filters: { ...selection, offset, limit: pageSize }, process, settings,
+            recordId, archiveId: recordId || write || settingsWrite ? page?.archiveId : undefined }),
           timeoutMs: 2500,
         })
         if (generation !== request || await $.session.root() !== project || generation !== request) return
@@ -124,9 +134,13 @@ export function registerHistoryPane(on: Parameters<Register>[0]) {
           draft = undefined
           await load()
         } else if ('record' in result) stack = [...stack, { ...result.record, returnKey }]
-        else page = result
+        else {
+          page = result
+          if (settingsWrite) editingSetting = undefined
+        }
       } catch {
-        if (generation === request) error = write ? 'Could not save. Check that the archive is active and try again.' :
+        if (generation === request) error = settingsWrite ? 'Could not confirm the change. Refresh settings before retrying.' :
+          write ? 'Could not save. Check that the archive is active and try again.' :
           recordId ? 'Evidence is unavailable within this scope.' : 'History is unavailable. Try Refresh.'
       } finally {
         if (generation === request) {
@@ -150,17 +164,19 @@ export function registerHistoryPane(on: Parameters<Register>[0]) {
     const coverage = page?.coverage
     const detail = stack.at(-1)
     const toolbar = row(views.map((name, index) => button(name, name === view ? name + ' •' : name, () => {
-        view = name
-        offset = 0
-        editing = undefined
+      view = name
+      offset = 0
+      editing = undefined
+      editingSetting = undefined
       draft = undefined
-        return change()
-      }, String(index + 1))))
+      return change()
+    }, name === 'Settings' ? 's' : String(index + 1))))
     const filterSummary = Object.entries(filters).map(([field, value]) => fields[field as Field] + ' ' + value).join(' · ')
     const heading = [
       line((root.split(/[\\/]/).filter(Boolean).at(-1) || root) + (page ? ' · ' + page.archiveId.slice(0, 8) : '')),
       ...(coverage ? [line(`${coverage.paused ? 'Paused' : 'Capturing'} · ${coverage.observations} records · ${coverage.lost} gaps · ${coverage.pending} pending`, true)] : []),
-      ...(view === 'Process Review' ? [line('Saved reviews · project scope', true)] : filterSummary ? [line(filterSummary, true)] : []),
+      ...(view === 'Process Review' ? [line('Saved reviews · project scope', true)] :
+        view !== 'Settings' && filterSummary ? [line(filterSummary, true)] : []),
     ]
     if (editing) {
       const field = editing
@@ -218,6 +234,59 @@ export function registerHistoryPane(on: Parameters<Register>[0]) {
       // Schedule the first load outside rendering so redraws never fetch in a loop.
       busy = true
       $.clock.after(0, load)
+    }
+    if (view === 'Settings') {
+      const controls = [...heading, toolbar, button('refresh', 'Refresh', () => { editingSetting = undefined; return change() }, 'r')]
+      if (busy) return column([...controls, line('Loading archive settings…')])
+      const settings = page && 'policy' in page ? page : undefined
+      if (!settings) return column([...controls, ...(error ? [line(error)] : [])])
+      const { policy, automaticSynthesisAvailable } = settings
+      const configure = (patch: Partial<Policy>) => load(undefined, undefined, undefined, { action: 'configure', policy: patch })
+      const field = editingSetting
+      if (field) return column([...controls,
+        button('cancel-setting', 'Cancel', () => { editingSetting = undefined; error = ''; return redraw() }),
+        ...(error ? [line(error)] : []),
+        ...(field === 'automaticRequestsPerDay' ? [
+          line('A positive limit allows the Claude Code Mod to send selected redacted evidence, including queued evidence, to Claude.', true),
+        ] : []),
+        Input({ key: 'edit-setting', label: settingLabels[field], submitLabel: 'Save', rows: field === 'excludedPaths' ? 3 : 1,
+          value: field === 'excludedPaths' ? policy.excludedPaths.join('\n') : String(policy[field]),
+          placeholder: field === 'excludedPaths' ? 'One project-relative path per line' :
+            field === 'excerptBytes' ? '0 for metadata only' : '0 to turn off automatic requests',
+          onSubmit: async value => {
+            if (field === 'excludedPaths') {
+              const paths = [...new Set(value.split('\n').map(path => path.trim()).filter(Boolean))]
+              if (paths.length <= 32 && paths.every(path => path.length <= 256 && evidencePath('/', path) === path)) {
+                return configure({ excludedPaths: paths })
+              }
+              error = 'Enter up to 32 valid project-relative paths, one per line.'
+            } else {
+              const input = value.trim()
+              const maximum = field === 'excerptBytes' ? maximumExcerptBytes : 1000
+              const number = Number(input)
+              if (/^\d+$/.test(input) && number <= maximum) return configure({ [field]: number })
+              error = 'Enter a whole number from 0 to ' + maximum + '.'
+            }
+            return redraw()
+          } }),
+      ])
+      const edit = (field: keyof Policy) => { editingSetting = field; error = ''; return redraw() }
+      return column([...controls,
+        ...(error ? [line(error)] : []),
+        line('Changes apply to this archive in both hosts and linked worktrees.'),
+        button('toggle-capture', coverage?.paused ? 'Resume capture' : 'Pause capture', () =>
+          load(undefined, undefined, undefined, { action: 'pause', paused: !coverage?.paused })),
+        line('Excluded paths · ' + policy.excludedPaths.length),
+        button('edit-exclusions', 'Edit excluded paths', () => edit('excludedPaths')),
+        line('Exclusions and excerpt limits affect future capture.', true),
+        line(policy.excerptBytes === 0 ? 'Captured text · Metadata only' : 'Captured text · Up to ' + policy.excerptBytes + ' bytes per excerpt'),
+        button('edit-excerpt', 'Set excerpt limit', () => edit('excerptBytes')),
+        line(policy.automaticRequestsPerDay === 0 ? 'Automatic synthesis · Off' :
+          'Automatic synthesis · ' + policy.automaticRequestsPerDay + ' requests per day'),
+        line(automaticSynthesisAvailable ? 'The Claude Code Mod sends selected redacted evidence to Claude for synthesis.' :
+          'Automatic synthesis requires the Claude Code Mod capture profile.', true),
+        button('edit-synthesis', 'Set daily request limit', () => edit('automaticRequestsPerDay')),
+      ])
     }
     if (view === 'Process Review') {
       const review = page && 'review' in page ? page.review : undefined

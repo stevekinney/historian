@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { ArchiveError, type ProjectIdentity } from './project-identity.ts'
 import { projectImage } from './project-image.ts'
-import { capturedReceiptSchema, captureSettings, projectExcerpt, type IncomingEvidence } from './capture-record.ts'
+import { capturedReceiptSchema, captureSettings, projectExcerpt, type CaptureSettingsAction, type IncomingEvidence } from './capture-record.ts'
 import { openArchiveDatabase, readCaptureSettings, writeCapture } from './archive-storage.ts'
 import { cleanReview, experimentHistoryInput, initializeProcessReviews, listProcessExperiments, processLedger, type ProcessAction, type ProcessReviewInput } from './process-review.ts'
 
@@ -186,16 +186,19 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         return { id }
       })
     },
-    pane(filters: HistoryFilters, decisionsOnly: boolean, recordId?: string, process?: ProcessAction) {
+    pane(filters: HistoryFilters, decisionsOnly: boolean, recordId?: string, process?: ProcessAction, policyAction?: CaptureSettingsAction) {
       if (process?.action === 'experiment' || process?.action === 'outcome') {
         return database.transaction(() => {
           requireActive()
           return processLedger(database, process, settings().excludedPaths)
         })
       }
+      if (policyAction?.action === 'configure') this.configure(policyAction.policy)
+      if (policyAction?.action === 'pause') this.setPaused(policyAction.paused)
       return database.transaction(() => {
-        const { archiveId, paused, lost, pending, lastWrite, observations } = this.status()
+        const { archiveId, paused, lost, pending, lastWrite, observations, capture } = this.status()
         const coverage = { paused, lost: lost ?? 0, pending: pending ?? 0, lastWrite: lastWrite ?? null, observations: observations ?? 0 }
+        if (policyAction) return { archiveId, coverage, policy: capture }
         if (process) return { archiveId, coverage, ...processLedger(database, process, settings().excludedPaths) }
         if (recordId) {
           const { id, text, effectiveText, provenance, evidence, revisions, relationships, attachments, scopeOmitted } =

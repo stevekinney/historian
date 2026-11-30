@@ -13,6 +13,7 @@ export function exportFixture() {
   const projectRoot = join(directory, 'project')
   mkdirSync(projectRoot)
   const archive = openArchive(join(directory, 'archive'), resolveProject(projectRoot))
+  archive.configure({ automaticRequestsPerDay: 2 })
   const now = Date.now()
   const oldText = 'We chose SQLite for offline storage.'
   const newText = 'We switched to PostgreSQL after starting shared hosting. <script>fixture()</script> /Users/example/secret'

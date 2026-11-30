@@ -1,6 +1,6 @@
 # Historian privacy
 
-Historian is a Lost Gradient plugin for local project history. This document describes the behavior of version `0.1.6`.
+Historian is a Lost Gradient plugin for local project history.
 
 ## What Historian saves
 
@@ -10,7 +10,7 @@ The archive is a SQLite database on the user's machine. Linked Git worktrees sha
 
 ## Model calls and sharing
 
-Historian keeps the archive on the machine where it runs. The Claude Code Mod can send selected excerpts through Claude's classification and completion APIs to synthesize decisions. The default budget is 20 automatic model requests per project per day. Set `automaticRequestsPerDay` to `0` to disable those automatic requests. An explicit request to review history can bring archive evidence into the host conversation, where the host's model and data settings apply.
+Historian keeps the archive on the machine where it runs. Automatic synthesis starts off for new archives. A positive `automaticRequestsPerDay` allowance lets the Claude Code Mod send selected excerpts through Claude's classification and completion APIs to synthesize decisions. Existing archives keep their prior allowance. An explicit request to review history can bring archive evidence into the host conversation, where the host's model and data settings apply.
 
 Historian writes exports locally when requested. Image inclusion is an explicit export choice. Review exported HTML, Markdown, and JSON before sharing them with other people.
 
