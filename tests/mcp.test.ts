@@ -61,8 +61,16 @@ async function withStdio(check: (fixture: StdioFixture) => Promise<void>) {
 test('stdio writes scoped notes and retains amendments and linked images', () =>
   withStdio(async ({ project, foreign, client, binding, call }) => {
     const listed = await client.listTools()
-    expect(listed.tools.map(tool => tool.name)).toEqual(['record_process_review', 'record_note', 'save_image', 'search_history', 'get_history', 'generate_artifact', 'list_process_experiments'])
+    expect(listed.tools.map(tool => tool.name)).toEqual([
+      'record_process_review', 'record_note', 'save_image', 'search_history', 'get_history', 'generate_artifact',
+      'list_process_experiments', 'get_usage',
+    ])
     expect(listed.tools.find(tool => tool.name === 'get_history')?.annotations?.readOnlyHint).toBe(true)
+    expect(listed.tools.find(tool => tool.name === 'get_usage')?.annotations?.readOnlyHint).toBe(true)
+    const usage = { session: 'session', from: 0, to: Date.now() }
+    expect((await client.callTool({ name: 'get_usage', arguments: usage })).structuredContent)
+      .toEqual({ code: 'historian_context_unavailable' })
+    expect((await call('get_usage', usage)).structuredContent).toMatchObject({ window: usage })
 
     const receipt = z.object({ id: z.uuid(), projectRoot: z.string() })
     const request = { text: 'Pick SQLite for offline history.', kind: 'decision', retryKey: 'storage-decision' }
