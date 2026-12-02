@@ -31,12 +31,12 @@ Run `bun run verify:clean-install` to rehearse both Node installs with Bun off t
 
 ### Install from the Lost Gradient marketplace
 
-Both hosts install `historian@lostgradient` from the same GitHub marketplace branch.
+Both hosts install `historian@lostgradient` from the [Lost Gradient marketplace](https://github.com/stevekinney/lostgradient-plugins). If you already registered the marketplace from the Historian repository, follow the [source migration guide](https://github.com/stevekinney/lostgradient-plugins#move-an-existing-installation).
 
 ```sh
-claude plugin marketplace add 'stevekinney/historian#marketplace'
+claude plugin marketplace add stevekinney/lostgradient-plugins
 claude plugin install historian@lostgradient --scope project
-codex plugin marketplace add stevekinney/historian --ref marketplace
+codex plugin marketplace add stevekinney/lostgradient-plugins
 codex plugin add historian@lostgradient
 ```
 
