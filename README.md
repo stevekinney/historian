@@ -1,5 +1,7 @@
 # Historian
 
+The Lost Gradient marketplace has moved to [a dedicated repository](https://github.com/stevekinney/lostgradient-plugins). Follow its [migration guide](https://github.com/stevekinney/lostgradient-plugins#move-an-existing-installation) to keep your installed plugins and settings. This branch is the pre-move catalog snapshot.
+
 Historian records evidence about how a project took shape. Its Claude Code Mod, local MCP server, and recording skill save selected lifecycle evidence, notes, and PNG or JPEG screenshots with the project, worktree, session, turn, and tool call that produced them. Linked Git worktrees share one history. Each independent clone has its own, even when it has the same name, remote, and commit.
 
 Lost Gradient releases Historian under the MIT license. See the [release notes](./CHANGELOG.md) and [privacy notes](./PRIVACY.md).
