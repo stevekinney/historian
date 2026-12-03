@@ -1,6 +1,6 @@
 {
   "name": "historian",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "Record local project history, decisions, and evidence across Claude Code and Codex.",
   "author": { "name": "Lost Gradient" },
   "license": "MIT",

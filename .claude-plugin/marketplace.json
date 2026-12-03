@@ -1,7 +1,7 @@
 {
-  "name": "lostgradient",
-  "description": "Local development marketplace for Historian by Lost Gradient.",
-  "owner": { "name": "Lost Gradient" },
+  "name": "stevekinney",
+  "description": "Local development marketplace for Historian.",
+  "owner": { "name": "Steve Kinney" },
   "plugins": [
     { "name": "historian", "source": "./plugin", "description": "Capture project notes and screenshot evidence." }
   ]

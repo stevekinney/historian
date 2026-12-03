@@ -161,7 +161,7 @@ try {
   const digest = createHash('sha256').update(readFileSync(join(projectA, 'screen.png'))).digest('hex')
 
   run(['claude', 'plugin', 'marketplace', 'add', market])
-  run(['claude', 'plugin', 'install', 'historian@lostgradient', '--scope', 'project'], projectA)
+  run(['claude', 'plugin', 'install', 'historian@stevekinney', '--scope', 'project'], projectA)
   await withSession(projectB, [], async send => {
     const turn = await send('Reply with the single word ready.')
     assert(!turn.find(event => event.subtype === 'init')?.tools?.some(tool => tool.startsWith(toolPrefix)))
@@ -210,7 +210,7 @@ try {
   console.log('Installed lifecycle hooks captured and redacted a real turn')
 
 
-  run(['claude', 'plugin', 'install', 'historian@lostgradient', '--scope', 'user'], projectA)
+  run(['claude', 'plugin', 'install', 'historian@stevekinney', '--scope', 'user'], projectA)
   const independent = await withSession(projectB, [], async send =>
     verifyWrite(await send(notePrompt('Historian rehearsal second project')), projectB, 'record_note'))
   const branch = await withSession(linked, [], async send =>
@@ -362,16 +362,16 @@ try {
   assert.equal(readReceipts().length, before)
   console.log('Disabled Mod rejected the write')
 
-  run(['claude', 'plugin', 'uninstall', 'historian@lostgradient', '--scope', 'project'], projectA)
-  run(['claude', 'plugin', 'uninstall', 'historian@lostgradient', '--scope', 'user'], projectA)
-  run(['claude', 'plugin', 'install', 'historian@lostgradient', '--scope', 'user'], projectA)
-  run(['claude', 'plugin', 'install', 'historian@lostgradient', '--scope', 'local'], projectA)
+  run(['claude', 'plugin', 'uninstall', 'historian@stevekinney', '--scope', 'project'], projectA)
+  run(['claude', 'plugin', 'uninstall', 'historian@stevekinney', '--scope', 'user'], projectA)
+  run(['claude', 'plugin', 'install', 'historian@stevekinney', '--scope', 'user'], projectA)
+  run(['claude', 'plugin', 'install', 'historian@stevekinney', '--scope', 'local'], projectA)
   const countBeforeOverlap = readReceipts().length
   const overlap = await withSession(projectA, [], async send =>
     verifyWrite(await send(notePrompt('Historian overlap receipt')), projectA, 'record_note'))
   assert.equal(readReceipts().length, countBeforeOverlap + 1)
   assert.equal(readReceipts().filter(row => row.receipt.toolUseId === overlap.receipt.toolUseId).length, 1)
-  run(['claude', 'plugin', 'disable', 'historian@lostgradient', '--scope', 'local'], projectA)
+  run(['claude', 'plugin', 'disable', 'historian@stevekinney', '--scope', 'local'], projectA)
   await withSession(projectA, [], async send => {
     const turn = await send('Reply with the single word ready.')
     assert(!turn.find(event => event.subtype === 'init')?.tools?.some(tool => tool.startsWith(toolPrefix)))
@@ -380,7 +380,7 @@ try {
     const turn = await send('Reply with the single word ready.')
     assert(turn.find(event => event.subtype === 'init')?.tools?.includes(toolPrefix + 'record_note'))
   })
-  run(['claude', 'plugin', 'enable', 'historian@lostgradient', '--scope', 'local'], projectA)
+  run(['claude', 'plugin', 'enable', 'historian@stevekinney', '--scope', 'local'], projectA)
   console.log('Local scope overlap deduplicated and local disable overrode user enablement')
 
   const artifact = await withSession(projectA, [], async send => {

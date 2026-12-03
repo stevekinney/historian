@@ -34,7 +34,7 @@ run(['git', 'worktree', 'add', '-b', 'review', linked])
 cpSync(resolve('.claude-plugin'), join(market, '.claude-plugin'), { recursive: true })
 cpSync(resolve('plugin'), join(market, 'plugin'), { recursive: true })
 run(['claude', 'plugin', 'marketplace', 'add', market])
-run(['claude', 'plugin', 'install', 'historian@lostgradient', '--scope', 'project'])
+run(['claude', 'plugin', 'install', 'historian@stevekinney', '--scope', 'project'])
 
 const archive = openArchive(directory, resolveProject(project))
 const subarchive = openArchive(directory, resolveProject(linked))

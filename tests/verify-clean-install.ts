@@ -23,6 +23,8 @@ const upgradeBaseline = process.env.HISTORIAN_UPGRADE_BASELINE
 const upgradeBaselineVersion = process.env.HISTORIAN_UPGRADE_BASELINE_VERSION
 const platform = { platform: process.platform, architecture: process.arch }
 const target = nodeArchive ? 'node' : platform.platform + '-' + platform.architecture
+const marketplaceName = 'stevekinney'
+const pluginId = 'historian@' + marketplaceName
 const installerArguments = ['/bin/sh', installer, ...(nodeArchive ? [] : ['--native'])]
 if (process.env.EXPECTED_HISTORIAN_PLATFORM) {
   assert.equal(platform.platform + '-' + platform.architecture, process.env.EXPECTED_HISTORIAN_PLATFORM)
@@ -98,10 +100,12 @@ try {
   assert.equal(new Set(entries.map(entry => entry.host + '/' + entry.platform)).size, expectedArchives)
   const installations = new Map<string, string>()
   let observationsBeforeInstall = 0
+  let baselinePluginId: string | undefined
   let baselineSessions: Awaited<ReturnType<typeof verifyInstalledNodeHosts>> | undefined
   const codexUserConfig = join(codexConfiguration, 'config.toml')
   const codexProjectConfig = join(project, '.codex', 'config.toml')
-  const projectActivation = '[plugins."historian@lostgradient"]\nenabled = true\n'
+  const activation = (id: string) => '[plugins."' + id + '"]\nenabled = true\n'
+  const projectActivation = activation(pluginId)
   if (nodeArchive) {
     const oldRuntime = join(fixture, 'old-node')
     mkdirSync(oldRuntime)
@@ -121,17 +125,22 @@ try {
     for (const host of ['claude', 'codex']) {
       run(['/bin/sh', join(baseline, 'install-historian'), host, upgradeBaselineVersion, baseline])
     }
-    const codexInstall = join(codexConfiguration, 'plugins/cache/lostgradient/historian', upgradeBaselineVersion)
+    const baselineMarketplace = z.object({ name: z.string() }).parse(JSON.parse(run([
+      'unzip', '-p', join(baseline, 'historian-codex-' + upgradeBaselineVersion + '-node.zip'), '.agents/plugins/marketplace.json',
+    ]))).name
+    baselinePluginId = 'historian@' + baselineMarketplace
+    const codexInstall = join(codexConfiguration, 'plugins/cache', baselineMarketplace, 'historian', upgradeBaselineVersion)
     baselineSessions = await verifyInstalledNodeHosts({ claude, codex, codexInstall, project, environment })
     observationsBeforeInstall = JSON.parse(run([join(codexInstall, 'dist/historian'), 'manage', 'status'])).observations
     assert(observationsBeforeInstall > 0)
     rmSync(join(project, codexImagePath))
     const configuration = readFileSync(codexUserConfig, 'utf8')
-    assert(configuration.includes(projectActivation.trimEnd()))
-    writeFileSync(codexUserConfig, configuration.replace(projectActivation.trimEnd(), projectActivation.trimEnd().replace('true', 'false')) +
+    const baselineActivation = activation(baselinePluginId)
+    assert(configuration.includes(baselineActivation))
+    writeFileSync(codexUserConfig, configuration.replace(baselineActivation, baselineActivation.replace('true', 'false')) +
       '\n[projects.' + JSON.stringify(project) + ']\ntrust_level = "trusted"\n')
     mkdirSync(join(project, '.codex'))
-    writeFileSync(codexProjectConfig, projectActivation)
+    writeFileSync(codexProjectConfig, baselineActivation)
   }
   for (const host of ['claude', 'codex'] as const) {
     const matching = entries.filter(entry => entry.host === host && entry.platform === target)
@@ -152,23 +161,36 @@ try {
     run([...installerArguments, host, version, releaseDirectory])
     assert.equal(readFileSync(join(marketplace, '.historian-checksum'), 'utf8').trim(), expected)
 
+    // A marketplace rename creates a new installed ID. Move the test project's old activation before starting either host.
+    if (baselinePluginId && baselinePluginId !== pluginId) {
+      if (host === 'claude') {
+        run([claude, 'plugin', 'uninstall', baselinePluginId, '--scope', 'project'])
+      } else {
+        const configuration = readFileSync(codexUserConfig, 'utf8')
+        assert(configuration.includes(projectActivation))
+        writeFileSync(codexUserConfig, configuration.replace(projectActivation, projectActivation.replace('true', 'false')))
+        writeFileSync(codexProjectConfig, projectActivation)
+        run([codex, 'plugin', 'remove', baselinePluginId])
+      }
+    }
+
     let installPath
     if (host === 'claude') {
       const listed = z.array(z.looseObject({ id: z.string() }))
         .parse(JSON.parse(run([claude, 'plugin', 'list', '--json'])))
-      const installed = listed.find(item => item.id === 'historian@lostgradient')
+      const installed = listed.find(item => item.id === pluginId)
       assert.equal(installed?.version, version)
       assert.equal(installed?.scope, 'project')
       installPath = z.object({ installPath: z.string() }).parse(installed).installPath
     } else {
-      installPath = join(codexConfiguration, 'plugins/cache/lostgradient/historian', version)
+      installPath = join(codexConfiguration, 'plugins/cache', marketplaceName, 'historian', version)
       if (upgradeBaseline) {
-        const userInventory = Bun.spawnSync([codex, 'plugin', 'list', '--json', '--marketplace', 'lostgradient'], { cwd: fixture, env: environment })
+        const userInventory = Bun.spawnSync([codex, 'plugin', 'list', '--json', '--marketplace', marketplaceName], { cwd: fixture, env: environment })
         assert.equal(userInventory.exitCode, 0, userInventory.stderr.toString())
         const [{ enabled }] = JSON.parse(userInventory.stdout.toString()).installed
         assert.equal(enabled, false, 'An upgrade must preserve disabled user activation.')
         assert.equal(readFileSync(codexProjectConfig, 'utf8'), projectActivation)
-        const [{ enabled: projectEnabled, version: installedVersion }] = JSON.parse(run([codex, 'plugin', 'list', '--json', '--marketplace', 'lostgradient'])).installed
+        const [{ enabled: projectEnabled, version: installedVersion }] = JSON.parse(run([codex, 'plugin', 'list', '--json', '--marketplace', marketplaceName])).installed
         assert.equal(projectEnabled, true)
         assert.equal(installedVersion, version)
       }

@@ -34,14 +34,14 @@ function writeJson(path: string, value: unknown) {
 function writeMarketplace(directory: string, host: typeof plugins[number]['host'], pluginPath: string) {
   if (host === 'claude') {
     writeJson(join(directory, '.claude-plugin/marketplace.json'), {
-      name: 'lostgradient',
-      description: 'Lost Gradient plugins for local project history.',
-      owner: { name: 'Lost Gradient' },
+      name: 'stevekinney',
+      description: 'Steve Kinney’s plugins for local project history.',
+      owner: { name: 'Steve Kinney' },
       plugins: [{ name: 'historian', source: pluginPath, description: 'Browse local project history and decision evidence.' }],
     })
   } else {
     writeJson(join(directory, '.agents/plugins/marketplace.json'), {
-      name: 'lostgradient',
+      name: 'stevekinney',
       plugins: [{
         name: 'historian', source: { source: 'local', path: pluginPath },
         policy: { installation: 'AVAILABLE', authentication: 'ON_INSTALL' },

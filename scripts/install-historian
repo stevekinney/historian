@@ -92,8 +92,8 @@ fi
 
 if [ "$node_archive" = false ]; then
   "$host" plugin marketplace add "$marketplace" && case "$host" in
-    claude) claude plugin install historian@lostgradient --scope project ;;
-    codex) codex plugin add historian@lostgradient ;;
+    claude) claude plugin install historian@stevekinney --scope project ;;
+    codex) codex plugin add historian@stevekinney ;;
   esac
   exit $?
 fi
@@ -105,9 +105,9 @@ import { basename, dirname, join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 
 const [host, marketplace, version] = process.argv.slice(2)
-const catalog = 'lostgradient'
-const plugin = 'historian@lostgradient'
-const enabledKey = 'plugins."historian@lostgradient".enabled'
+const catalog = 'stevekinney'
+const plugin = 'historian@stevekinney'
+const enabledKey = 'plugins."historian@stevekinney".enabled'
 
 function command(arguments_, json = false) {
   const result = spawnSync(host, arguments_, { encoding: 'utf8', stdio: json ? ['ignore', 'pipe', 'inherit'] : 'inherit' })
@@ -174,7 +174,7 @@ try {
     const owned = previous && dirname(dirname(previous)) === installerRoot &&
       /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9_.-]+)?$/.test(basename(previous)) &&
       /^[a-f0-9]{64}$/.test(readFileSync(join(previous, '.historian-checksum'), 'utf8').trim())
-    if (!owned) throw new Error('Lost Gradient is already registered from another source. Update Historian through that marketplace.')
+    if (!owned) throw new Error('The stevekinney marketplace is already registered from another source. Update Historian through that marketplace.')
   }
 
   const add = () => command(['plugin', 'marketplace', 'add', marketplace])

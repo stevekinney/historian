@@ -1,5 +1,9 @@
 # Historian release notes
 
+## 0.1.10
+
+- Install as `historian@stevekinney` in Claude Code and Codex. Moving an existing installation keeps its external archive and requires moving activation to the new plugin ID.
+
 ## 0.1.9
 
 - Add the shared Lost Gradient icon and publisher metadata to both host packages.
