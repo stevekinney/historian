@@ -1,9 +1,11 @@
 {
   "name": "historian",
   "displayName": "Historian",
-  "version": "0.1.8",
-  "description": "Build a local history of project decisions and their evidence, then review how you work in Claude Code.",
+  "version": "0.1.9",
+  "description": "Record local project history, decisions, and evidence across Claude Code and Codex.",
   "author": { "name": "Lost Gradient" },
+  "repository": "https://github.com/stevekinney/historian",
+  "icon": "./assets/icon.png",
   "license": "MIT",
   "keywords": ["project-history", "decision-records", "process-review", "local-first"],
   "commands": {

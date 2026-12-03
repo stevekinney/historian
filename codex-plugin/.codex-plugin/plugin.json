@@ -1,7 +1,7 @@
 {
   "name": "historian",
-  "version": "0.1.8",
-  "description": "Records redacted Codex project activity in the local Historian archive.",
+  "version": "0.1.9",
+  "description": "Record local project history, decisions, and evidence across Claude Code and Codex.",
   "author": { "name": "Lost Gradient" },
   "license": "MIT",
   "keywords": ["project-history", "lifecycle-hooks", "local-first"],
@@ -10,6 +10,10 @@
     "shortDescription": "Local project history",
     "longDescription": "Record selected Codex lifecycle events, notes, and screenshots in a local SQLite archive shared with Claude Code. Use the Historian command line to search, review, and export history.",
     "developerName": "Lost Gradient",
+    "websiteURL": "https://github.com/stevekinney/historian",
+    "brandColor": "#0D3635",
+    "composerIcon": "./assets/icon.png",
+    "logo": "./assets/icon.png",
     "category": "Developer Tools",
     "capabilities": ["Capture local project activity", "Record notes and screenshots", "Share an archive with Claude Code"]
   },

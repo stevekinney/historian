@@ -1,5 +1,9 @@
 # Historian release notes
 
+## 0.1.9
+
+- Add the shared Lost Gradient icon and publisher metadata to both host packages.
+
 ## 0.1.8
 
 - Count each Codex child request once in `get_usage`, including the first request when the child inherits a copy of its parent's history.

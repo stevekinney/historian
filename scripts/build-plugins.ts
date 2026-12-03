@@ -141,7 +141,7 @@ try {
       const pluginRoot = join(marketplace, 'historian')
       mkdirSync(pluginRoot, { recursive: true })
       const components = host === 'claude' ? ['.claude-plugin', '.mcp.json', 'hooks', 'skills'] : ['.codex-plugin', '.mcp.json', 'hooks.json']
-      for (const file of components) cpSync(join(source, file), join(pluginRoot, file), {
+      for (const file of [...components, 'assets']) cpSync(join(source, file), join(pluginRoot, file), {
         recursive: true,
         filter: path => !path.endsWith('.test.ts') && !path.endsWith('/.claude-plugin/types'),
       })

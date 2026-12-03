@@ -1,10 +1,27 @@
 # Historian
 
+<img src="https://raw.githubusercontent.com/stevekinney/historian/main/plugin/assets/icon.png" width="96" height="96" alt="Historian icon">
+
 Historian records evidence about how a project took shape. Its Claude Code Mod, local MCP server, and recording skill save selected lifecycle evidence, notes, and PNG or JPEG screenshots with the project, worktree, session, turn, and tool call that produced them. Linked Git worktrees share one history. Each independent clone has its own, even when it has the same name, remote, and commit.
 
 Lost Gradient releases Historian under the MIT license. See the [release notes](./CHANGELOG.md) and [privacy notes](./PRIVACY.md).
 
-## Local installation
+## Install
+
+### Lost Gradient marketplace
+
+Both hosts install `historian@lostgradient` from the [Lost Gradient marketplace](https://github.com/stevekinney/agent-plugins). If you already registered the marketplace from the Historian repository, follow the [source migration guide](https://github.com/stevekinney/agent-plugins#move-an-existing-installation).
+
+```sh
+claude plugin marketplace add stevekinney/agent-plugins
+claude plugin install historian@lostgradient --scope project
+codex plugin marketplace add stevekinney/agent-plugins
+codex plugin add historian@lostgradient
+```
+
+For local rehearsal, pass the absolute path to the staged `release/marketplace/` directory as the marketplace source. Both plugin manifests carry the release version so installed copies can update when a new version is published.
+
+### Local development
 
 The portable release packages require Node.js 24 or later. Bun is needed to build from source. Run `bun install --frozen-lockfile` and `bun run build` on the platform you are packaging. The build stages the Claude package in `plugin/` and the Codex package in `codex-plugin/`. Register the local marketplace with `claude plugin marketplace add <absolute-path-to-historian>`. From a project, run `claude plugin install historian@lostgradient --scope project`. For all projects, use `--scope user`. Start a new Claude CLI session and use `/historian:record-history` or ask Claude to call `record_note` or `save_image`. Supply a project-relative PNG or JPEG path for a screenshot. MCP clients can also send base64 image bytes with a matching MIME type. Use `search_history` to find records and `get_history` to read their evidence, corrections, and attachments. To update a decision, add a correction with `record_note` and set `amends` to its record ID.
 
@@ -19,8 +36,8 @@ Run `bun install --frozen-lockfile` and `bun run build:release` to build two por
 Starting with Historian `0.1.3`, use the same `install-historian` script for a fresh portable install or an upgrade. Download it with `SHA256SUMS` and the ZIP for your host from the corresponding [GitHub release](https://github.com/stevekinney/historian/releases) into one directory, then run it from your project.
 
 ```sh
-sh /path/to/release/install-historian claude 0.1.8
-sh /path/to/release/install-historian codex 0.1.8
+sh /path/to/release/install-historian claude 0.1.9
+sh /path/to/release/install-historian codex 0.1.9
 ```
 
 The installer checks the selected ZIP's SHA-256 before extracting it and registering the local marketplace. Installed marketplace files live under `~/.local/share/historian/marketplaces/` by default. Set `HISTORIAN_INSTALL_DIRECTORY` to choose another location. Review and trust the installed Codex hooks before starting a new session.
@@ -29,26 +46,13 @@ The script upgrades existing portable installs from `0.1.1` through `0.1.6` usin
 
 Run `bun run verify:clean-install` to rehearse both Node installs with Bun off the hosts' `PATH` and loopback model fixtures. The verifier checks that a Claude MCP note, a Codex MCP note and screenshot, and a Codex hook event share one SQLite archive under distinct host sessions. It also checks that the Codex tools reject missing or conflicting host metadata and that the installed timeline can read a decision and its linked Claude evidence. Set `HISTORIAN_TEST_NODE` to an absolute Node executable path to test a specific release. The release rehearsal builds the ZIPs once and verifies those same files on macOS and Linux, arm64 and x64, using Node 24.22.1.
 
-### Install from the Lost Gradient marketplace
-
-Both hosts install `historian@lostgradient` from the [Lost Gradient marketplace](https://github.com/stevekinney/agent-plugins). If you already registered the marketplace from the Historian repository, follow the [source migration guide](https://github.com/stevekinney/agent-plugins#move-an-existing-installation).
-
-```sh
-claude plugin marketplace add stevekinney/agent-plugins
-claude plugin install historian@lostgradient --scope project
-codex plugin marketplace add stevekinney/agent-plugins
-codex plugin add historian@lostgradient
-```
-
-For local rehearsal, pass the absolute path to the staged `release/marketplace/` directory as the marketplace source. Both plugin manifests carry the release version so installed copies can update when a new version is published.
-
 ### Native fallback
 
 Run `bun run build:native-release` on macOS to build platform-specific ZIPs for macOS arm64 and x64 and glibc Linux arm64 and x64. The ZIPs and their checksum list live directly under `release/`. The macOS executables are ad-hoc signed for local rehearsal. Pass `--native` to select the executable for your operating system and CPU.
 
 ```sh
-sh /path/to/release/install-historian --native claude 0.1.8
-sh /path/to/release/install-historian --native codex 0.1.8
+sh /path/to/release/install-historian --native claude 0.1.9
+sh /path/to/release/install-historian --native codex 0.1.9
 ```
 
 Run `bun run verify:clean-native-install` locally to verify checksum rejection, binary architecture, and the installed hook or MCP entry point. The credentialed `verify:release` includes this check and the live Claude gates.
