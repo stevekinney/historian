@@ -5,6 +5,7 @@
 - Preserve each recorded session's complete host transcript in the project archive, including subagent transcripts, stored tool results, and workflow files. The copy is verbatim and compressed. Pause stops it and purge removes it.
 - Import earlier sessions with `manage backfill <transcript-directory>`.
 - `manage status` reports preserved sessions, files, and bytes.
+- Index every prompt, reply, command, edit, commit, pull request, question, answer, subagent, and failure from the preserved transcripts, with the directory and branch where each happened. `manage index rebuild` rebuilds the index from the preserved files.
 
 ## 0.1.10
 

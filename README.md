@@ -129,6 +129,8 @@ To import sessions that ran before Historian was installed, name the host's tran
 <path-to-historian-executable> manage backfill <transcript-directory>
 ```
 
+Historian reads the preserved transcripts into an event index: one event for each prompt, reply, command, edit, commit, pull request, question and answer, subagent, and failure, with the directory and branch where it happened. The index updates whenever new bytes are stored. `manage index rebuild` discards it and reads every preserved transcript again, and `manage status` reports the indexed events and failures.
+
 The preserved copy is verbatim. See the [privacy notes](./PRIVACY.md) before backing up or sharing an archive directory. Pause stops preservation, and purge removes the preserved files.
 
 Open the Settings tab in `/historian:open` to pause or resume the archive, edit excluded paths, set the excerpt limit, or change the daily automatic synthesis allowance. Changes apply to Claude and Codex capture and to all linked worktrees using that archive. Read the same policy from either host with `manage status`.

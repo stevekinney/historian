@@ -1,0 +1,343 @@
+import { isAbsolute, join, normalize } from 'node:path'
+import type { Database } from './archive-storage.ts'
+import { initializePreservation, preservedFile } from './preserve.ts'
+
+const outputLimit = 16_384
+const titleLimit = 240
+
+export type IndexedEvent = {
+  id: string; session_id: string; source_file: string; source_id: string; sequence: number; occurred_at: number
+  kind: string; actor: string; agent_id: string | null; tool: string | null; outcome: string | null
+  directory: string | null; branch: string | null; commit_id: string | null; parent_id: string | null
+  title: string; body: string; detail: string | null
+}
+type Draft = Omit<IndexedEvent, 'session_id' | 'source_file' | 'sequence' | 'agent_id' | 'id'> & { key: string }
+type Update = { key: string; outcome: string; output: string; extra?: Record<string, unknown>; body?: string }
+type Json = Record<string, unknown>
+
+/** Installs the derived index. Every row can be rebuilt from the preserved transcripts. */
+export function initializeEventIndex(database: Database) {
+  initializePreservation(database)
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS events (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL, source_file TEXT NOT NULL, source_id TEXT NOT NULL,
+      sequence INTEGER NOT NULL, occurred_at INTEGER NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL,
+      agent_id TEXT, tool TEXT, outcome TEXT, directory TEXT, branch TEXT, commit_id TEXT, parent_id TEXT,
+      title TEXT NOT NULL, body TEXT NOT NULL, detail TEXT
+    );
+    CREATE INDEX IF NOT EXISTS events_time ON events (occurred_at, session_id, sequence);
+    CREATE INDEX IF NOT EXISTS events_session ON events (session_id, source_file, sequence);
+    CREATE INDEX IF NOT EXISTS events_kind ON events (kind, outcome);
+    CREATE TABLE IF NOT EXISTS indexed_files (
+      session_id TEXT NOT NULL, relative_path TEXT NOT NULL, indexed_bytes INTEGER NOT NULL, lines INTEGER NOT NULL,
+      PRIMARY KEY (session_id, relative_path)
+    );
+  `)
+}
+
+const text = (value: unknown) => typeof value === 'string' ? value : ''
+const record = (value: unknown): Json => value && typeof value === 'object' && !Array.isArray(value) ? value as Json : {}
+const list = (value: unknown): unknown[] => Array.isArray(value) ? value : []
+const short = (value: string) => {
+  const line = value.trim().split('\n', 1)[0] ?? ''
+  return line.length > titleLimit ? line.slice(0, titleLimit) : line
+}
+const time = (value: unknown) => {
+  const parsed = typeof value === 'number' ? value : Date.parse(text(value))
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+function blockText(content: unknown) {
+  if (typeof content === 'string') return content
+  return list(content).map(block => {
+    const item = record(block)
+    return item.type === 'text' || item.type === 'input_text' || item.type === 'output_text' ? text(item.text) : ''
+  }).filter(Boolean).join('\n')
+}
+
+/** Names who a main-thread prompt came from, using the origin the host recorded. */
+function promptActor(line: Json, body: string, subagent: boolean) {
+  const origin = text(record(line.origin).kind)
+  if (origin === 'human') return 'human'
+  if (origin === 'task-notification' || /^\s*<(?:task-notification|ci-monitor-event)>/.test(body)) return 'notification'
+  if (origin === 'peer') return 'peer'
+  if (subagent) return 'coordinator'
+  if (line.isMeta === true || /^\s*<[\w-]+>/.test(body) || line.isCompactSummary === true) return 'host'
+  return origin ? 'host' : 'human'
+}
+
+/** A command that starts by changing directory ran there, whatever directory the session stood in. */
+function commandDirectory(command: string, cwd: string | null) {
+  const match = /^\s*cd\s+(?:--\s+)?(?:'([^'\n]+)'|"([^"\n]+)"|([^\s;&|<>()]+))\s*(?:&&|;)/.exec(command)
+  const target = match?.[1] ?? match?.[2] ?? match?.[3]
+  if (!target) return { directory: cwd, moved: false }
+  if (isAbsolute(target) || target.startsWith('~')) return { directory: target.replace(/\/+$/, '') || '/', moved: true }
+  return { directory: cwd ? normalize(join(cwd, target)) : target, moved: true }
+}
+
+/** Reads the subject of a commit made with `-m`, including a message supplied through a here-document. */
+function quietCommitSubject(command: string) {
+  if (!/\bgit\b[^\n]*\bcommit\b/.test(command)) return undefined
+  const message = /\s-[a-zA-Z]*m\s+(?:"((?:[^"\\]|\\[\s\S])*)"|'([^']*)')/.exec(command)
+  const value = (message?.[1] ?? message?.[2] ?? '').replace(/^\$\(cat <<-?\s*'?\w+'?\s*\n/, '')
+  // An amended commit or one that reads its message from a file still happened.
+  return value.split('\n').map(line => line.trim()).find(Boolean)?.replace(/\\(["$`\\])/g, '$1') || ''
+}
+
+function patchText(result: Json, input: Json) {
+  const hunks = list(result.structuredPatch).map(hunk => {
+    const item = record(hunk)
+    return `@@ -${item.oldStart},${item.oldLines} +${item.newStart},${item.newLines} @@\n` + list(item.lines).map(text).join('\n')
+  })
+  if (hunks.length) return hunks.join('\n')
+  if (typeof input.old_string === 'string' || typeof input.new_string === 'string') {
+    return text(input.old_string).split('\n').map(line => '-' + line).join('\n') + '\n' +
+      text(input.new_string).split('\n').map(line => '+' + line).join('\n')
+  }
+  return text(input.content).split('\n').map(line => '+' + line).join('\n')
+}
+
+function resultText(block: Json, result: unknown) {
+  const structured = record(result)
+  if (typeof structured.stdout === 'string' || typeof structured.stderr === 'string') {
+    return [text(structured.stdout), text(structured.stderr)].filter(Boolean).join('\n')
+  }
+  // A failed call's block carries the whole message; the structured result is often only its first line.
+  return blockText(block.content) || (typeof result === 'string' ? result : '')
+}
+
+type Parsed = { drafts: Draft[]; updates: Update[] }
+
+/** Turns one Claude Code transcript line into the events it records. */
+function claudeLine(line: Json, subagent: boolean): Parsed {
+  const drafts: Draft[] = []
+  const updates: Update[] = []
+  const at = time(line.timestamp)
+  const cwd = typeof line.cwd === 'string' ? line.cwd : null
+  const branch = typeof line.gitBranch === 'string' && line.gitBranch ? line.gitBranch : null
+  const base = { occurred_at: at, tool: null, outcome: null, directory: cwd, branch, commit_id: null, parent_id: null, detail: null }
+  const uuid = text(line.uuid)
+  const message = record(line.message)
+  if (line.type === 'pr-link') {
+    const url = text(line.prUrl)
+    drafts.push({ ...base, directory: null, branch: null, key: 'pull-request:' + url, source_id: url, kind: 'pull_request', actor: 'host',
+      title: `${text(line.prRepository)}#${line.prNumber}`, body: url, detail: JSON.stringify({ number: line.prNumber, repository: line.prRepository, url }) })
+  } else if (line.type === 'system' && (line.subtype === 'compact_boundary' || line.subtype === 'api_error')) {
+    const failed = line.subtype === 'api_error'
+    drafts.push({ ...base, key: uuid, source_id: uuid, kind: failed ? 'failure' : 'compaction', actor: 'host',
+      outcome: failed ? 'error' : null, title: failed ? 'Model request failed' : 'Conversation compacted', body: text(line.content) })
+  } else if (line.type === 'assistant') {
+    const body = blockText(message.content)
+    if (body) drafts.push({ ...base, key: uuid, source_id: uuid, kind: 'reply', actor: subagent ? 'agent' : 'model', title: short(body), body })
+    for (const block of list(message.content)) {
+      const use = record(block)
+      if (use.type !== 'tool_use' || typeof use.id !== 'string') continue
+      const name = text(use.name)
+      const input = record(use.input)
+      const common = { ...base, key: use.id, source_id: use.id, actor: subagent ? 'agent' : 'model', tool: name, outcome: 'pending', detail: JSON.stringify({ input }) }
+      if (name === 'Bash') {
+        const command = text(input.command)
+        const where = commandDirectory(command, cwd)
+        drafts.push({ ...common, kind: 'command', directory: where.directory, branch: where.moved ? null : branch,
+          title: short(text(input.description) || command), body: command })
+      } else if (name === 'Edit' || name === 'Write' || name === 'NotebookEdit') {
+        const path = text(input.file_path) || text(input.notebook_path)
+        drafts.push({ ...common, kind: 'edit', title: path, body: patchText({}, input) })
+      } else if (name === 'AskUserQuestion') {
+        const questions = list(input.questions).map(question => text(record(question).question))
+        drafts.push({ ...common, kind: 'question', title: short(questions[0] ?? 'Question'), body: questions.join('\n') })
+      } else if (name === 'Agent' || name === 'Task') {
+        drafts.push({ ...common, kind: 'subagent', tool: text(input.subagent_type) || name,
+          title: short(text(input.description) || text(input.prompt)), body: text(input.prompt) })
+      } else {
+        drafts.push({ ...common, kind: 'tool', title: short(name + ' ' + (text(input.file_path) || text(input.pattern) || text(input.query) || text(input.url) || text(input.description))), body: JSON.stringify(input) })
+      }
+    }
+  } else if (line.type === 'user') {
+    const results = list(message.content).map(record).filter(block => block.type === 'tool_result' && typeof block.tool_use_id === 'string')
+    if (!results.length) {
+      const body = blockText(message.content)
+      if (!body) return { drafts, updates }
+      const interrupted = body.startsWith('[Request interrupted by user')
+      drafts.push({ ...base, key: uuid, source_id: uuid, kind: interrupted ? 'interruption' : 'prompt',
+        actor: interrupted ? 'human' : promptActor(line, body, subagent), title: short(body), body })
+    }
+    for (const block of results) {
+      const result = line.toolUseResult
+      const structured = record(result)
+      const decision = text(record(line.permissionDecision).decision)
+      const output = resultText(block, result)
+      const outcome = decision && decision !== 'accept' ? 'denied' : structured.interrupted === true ? 'interrupted' :
+        block.is_error === true ? 'error' : 'success'
+      const extra: Record<string, unknown> = {}
+      let body: string | undefined
+      if (Array.isArray(structured.structuredPatch) && structured.structuredPatch.length) body = patchText(structured, {})
+      if (structured.answers && typeof structured.answers === 'object') {
+        extra.answers = structured.answers
+        body = Object.entries(record(structured.answers)).map(([question, answer]) => `${question}\n→ ${typeof answer === 'string' ? answer : JSON.stringify(answer)}`).join('\n\n')
+      }
+      if (typeof structured.agentId === 'string') extra.childAgentId = structured.agentId
+      updates.push({ key: text(block.tool_use_id), outcome: structured.answers ? 'answered' : outcome, output, extra, body })
+      // Git prints the branch and new commit ID when a commit lands.
+      for (const commit of output.matchAll(/^\[([^\s\]]+)(?: \([^)]*\))? ([0-9a-f]{7,40})\] (.*)$/gm)) {
+        drafts.push({ ...base, key: text(block.tool_use_id) + ':commit:' + commit[2], source_id: text(block.tool_use_id), kind: 'commit', actor: 'tool',
+          tool: 'git', outcome: 'success', branch: commit[1] ?? null, commit_id: commit[2] ?? null, parent_id: text(block.tool_use_id),
+          directory: null, title: short(commit[3] ?? ''), body: commit[3] ?? '' })
+      }
+    }
+  }
+  return { drafts, updates }
+}
+
+/** Turns one Codex session line into events. `state` carries the directory the latest turn context named. */
+function codexLine(line: Json, state: { cwd: string | null }): Parsed {
+  const drafts: Draft[] = []
+  const updates: Update[] = []
+  const payload = record(line.payload)
+  const at = time(line.timestamp)
+  const base = { occurred_at: at, tool: null, outcome: null, directory: state.cwd, branch: null, commit_id: null, parent_id: null, detail: null }
+  const ordinal = String(line.ordinal ?? at)
+  if (line.type === 'session_meta' || line.type === 'turn_context') {
+    if (typeof payload.cwd === 'string') state.cwd = payload.cwd
+  } else if (line.type === 'event_msg' && (payload.type === 'task_started' || payload.type === 'task_complete')) {
+    const started = payload.type === 'task_started'
+    const turn = text(payload.turn_id)
+    drafts.push({ ...base, key: (started ? 'turn-start:' : 'turn-complete:') + turn, source_id: turn, kind: started ? 'turn.start' : 'turn.complete',
+      actor: 'host', outcome: started ? null : 'completed', title: started ? 'Turn started' : short(text(payload.last_agent_message) || 'Turn completed'),
+      body: started ? '' : text(payload.last_agent_message) })
+  } else if (line.type === 'response_item' && payload.type === 'message' && (payload.role === 'user' || payload.role === 'assistant')) {
+    const body = blockText(payload.content)
+    const id = text(payload.id) || 'message:' + ordinal
+    if (body) drafts.push({ ...base, key: id, source_id: id, kind: payload.role === 'user' ? 'prompt' : 'reply',
+      actor: payload.role === 'user' ? (/^\s*<[\w-]+>/.test(body) ? 'host' : 'human') : 'model', title: short(body), body })
+  } else if (line.type === 'response_item' && typeof payload.call_id === 'string' && text(payload.type).endsWith('_call')) {
+    const name = text(payload.name) || text(payload.type)
+    const raw = payload.input ?? payload.arguments ?? payload.action
+    let input: unknown = raw
+    if (typeof raw === 'string') {
+      try {
+        input = JSON.parse(raw)
+      } catch {
+        input = raw
+      }
+    }
+    const fields = record(input)
+    const command = Array.isArray(fields.command) ? fields.command.map(text).join(' ') : text(fields.command) || text(fields.cmd)
+    const common = { ...base, key: payload.call_id, source_id: payload.call_id, actor: 'model', tool: name, outcome: 'pending', detail: JSON.stringify({ input }) }
+    if (name === 'apply_patch') drafts.push({ ...common, kind: 'edit', title: 'apply_patch', body: typeof input === 'string' ? input : text(fields.input) || text(fields.patch) || JSON.stringify(input) })
+    else if (command) {
+      const where = commandDirectory(command, text(fields.workdir) || text(fields.cwd) || state.cwd)
+      drafts.push({ ...common, kind: 'command', directory: where.directory, title: short(command), body: command })
+    } else drafts.push({ ...common, kind: 'tool', title: short(name), body: typeof input === 'string' ? input : JSON.stringify(input) })
+  } else if (line.type === 'response_item' && typeof payload.call_id === 'string' && text(payload.type).endsWith('_call_output')) {
+    let output = typeof payload.output === 'string' ? payload.output : JSON.stringify(payload.output ?? '')
+    let exit: number | undefined
+    try {
+      const parsed = record(JSON.parse(output))
+      const code = record(parsed.metadata).exit_code
+      if (typeof code === 'number') exit = code
+      if (typeof parsed.output === 'string') output = parsed.output
+    } catch {
+      const header = /^Exit code: (-?\d+)/.exec(output)
+      if (header) exit = Number(header[1])
+    }
+    updates.push({ key: payload.call_id, outcome: exit === undefined || exit === 0 ? 'success' : 'error', output, extra: exit === undefined ? {} : { exitCode: exit } })
+  }
+  return { drafts, updates }
+}
+
+/** Indexes the bytes of each preserved transcript that the index has not yet read. */
+export function indexSessions(database: Database, dataDirectory: string, archiveId: string, options: { rebuild?: boolean } = {}) {
+  initializeEventIndex(database)
+  if (options.rebuild) database.transaction(() => database.exec('DELETE FROM events; DELETE FROM indexed_files;'))
+  const files = database.query<{ session_id: string; relative_path: string; host: string; source_bytes: number; indexed_bytes: number | null; lines: number | null }, []>(`
+    SELECT preserved.session_id, preserved.relative_path, preserved.host, preserved.source_bytes, indexed.indexed_bytes, indexed.lines
+    FROM preserved_files AS preserved
+    LEFT JOIN indexed_files AS indexed ON indexed.session_id = preserved.session_id AND indexed.relative_path = preserved.relative_path
+    WHERE preserved.relative_path LIKE '%.jsonl' AND coalesce(indexed.indexed_bytes, -1) < preserved.source_bytes
+    ORDER BY preserved.session_id, preserved.relative_path
+  `).all()
+  const summary = { files: 0, events: 0 }
+  const insert = database.prepare(`INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`)
+  const complete = database.prepare(`
+    UPDATE events SET outcome = ?, body = coalesce(?, body),
+      detail = json_patch(coalesce(detail, '{}'), ?)
+    WHERE id = ?`)
+  const commandOf = database.query<{ kind: string; body: string; directory: string | null; branch: string | null; occurred_at: number }, [string]>(
+    'SELECT kind, body, directory, branch, occurred_at FROM events WHERE id = ?')
+  for (const file of files) {
+    const bytes = preservedFile(database, dataDirectory, archiveId, file.session_id, file.relative_path)
+    if (!bytes) continue
+    // A file shorter than what was indexed was rewritten by the host, so its earlier events no longer stand.
+    const restart = file.indexed_bytes === null || file.indexed_bytes > bytes.length
+    const start = restart ? 0 : file.indexed_bytes ?? 0
+    const end = bytes.lastIndexOf(0x0a) + 1
+    if (end <= start && !restart) continue
+    const agent = /^(?:subagents|agents)\/(?:agent-)?(.+)\.jsonl$/.exec(file.relative_path)?.[1] ?? null
+    const state = { cwd: null as string | null }
+    let sequence = restart ? 0 : file.lines ?? 0
+    database.transaction(() => {
+      if (restart && file.indexed_bytes !== null) database.run('DELETE FROM events WHERE session_id = ? AND source_file = ?', [file.session_id, file.relative_path])
+      // A Codex line's directory comes from an earlier line, so its files are read from the top and only new lines emit.
+      const from = file.host === 'codex' ? 0 : start
+      const seen = sequence
+      if (file.host === 'codex') sequence = 0
+      for (const raw of bytes.subarray(from, Math.max(from, end)).toString('utf8').split('\n')) {
+        if (!raw) continue
+        sequence++
+        let line: Json
+        try {
+          line = record(JSON.parse(raw))
+        } catch {
+          continue
+        }
+        const parsed = file.host === 'codex' ? codexLine(line, state) : claudeLine(line, agent !== null)
+        if (file.host === 'codex' && sequence <= seen) continue
+        for (const draft of parsed.drafts) {
+          const { key, ...event } = draft
+          const result = insert.run(file.session_id + ':' + key, file.session_id, file.relative_path, event.source_id, sequence, event.occurred_at,
+            event.kind, event.actor, agent, event.tool, event.outcome, event.directory, event.branch, event.commit_id,
+            event.parent_id ? file.session_id + ':' + event.parent_id : null, event.title, event.body, event.detail)
+          summary.events += Number(result.changes)
+        }
+        for (const update of parsed.updates) {
+          const output = update.output.length > outputLimit ? update.output.slice(0, outputLimit) : update.output
+          const id = file.session_id + ':' + update.key
+          complete.run(update.outcome, update.body ?? null,
+            JSON.stringify({ ...update.extra, output, outputLength: update.output.length }), id)
+          if (update.outcome !== 'success' || parsed.drafts.some(draft => draft.kind === 'commit' && draft.parent_id === update.key)) continue
+          // A quiet commit prints nothing, so its subject comes from the command and its ID from any log line that repeats it.
+          const command = commandOf.get(id)
+          const subject = command?.kind === 'command' ? quietCommitSubject(command.body) : undefined
+          if (!command || subject === undefined) continue
+          const escaped = subject.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          const commit = subject ? new RegExp('^([0-9a-f]{7,40}) ' + escaped, 'm').exec(update.output)?.[1] ?? null : null
+          const result = insert.run(id + ':commit:' + (commit ?? 'unprinted'), file.session_id, file.relative_path, update.key, sequence, command.occurred_at,
+            'commit', 'tool', agent, 'git', 'success', command.directory, command.branch, commit, id, short(subject) || 'Commit (message not on the command line)', subject, null)
+          summary.events += Number(result.changes)
+        }
+      }
+      database.run(`INSERT INTO indexed_files VALUES (?, ?, ?, ?) ON CONFLICT (session_id, relative_path)
+        DO UPDATE SET indexed_bytes = excluded.indexed_bytes, lines = excluded.lines`,
+      [file.session_id, file.relative_path, end, sequence])
+    })
+    summary.files++
+  }
+  return summary
+}
+
+export function readEvents(database: Database, sessionId?: string) {
+  initializeEventIndex(database)
+  return database.query<IndexedEvent, [string | null]>(`
+    SELECT * FROM events WHERE (?1 IS NULL OR session_id = ?1) ORDER BY occurred_at, session_id, source_file, sequence, id
+  `).all(sessionId ?? null)
+}
+
+export function eventIndexStatus(database: Database) {
+  initializeEventIndex(database)
+  return database.query<{ events: number; failures: number; files: number }, []>(`
+    SELECT (SELECT count(*) FROM events) AS events,
+      (SELECT count(*) FROM events WHERE outcome = 'error') AS failures,
+      (SELECT count(*) FROM indexed_files) AS files
+  `).get() ?? { events: 0, failures: 0, files: 0 }
+}

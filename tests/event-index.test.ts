@@ -1,0 +1,193 @@
+import { expect, test } from 'bun:test'
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { openArchiveDatabase } from '../source/archive-storage'
+import { indexSessions, readEvents } from '../source/event-index'
+import { preserveSession } from '../source/preserve'
+import { resolveProject } from '../source/project-identity'
+
+const sessionId = '0f6f3c1e-2b7a-4a55-9d0e-6f6f3c1e2b7a'
+const root = '/work/app'
+const worktree = '/work/app/.claude/worktrees/agent-a1'
+let clock = Date.parse('2026-12-01T10:00:00Z')
+const stamp = () => new Date(clock += 1000).toISOString()
+const jsonl = (lines: object[]) => lines.map(line => JSON.stringify(line)).join('\n') + '\n'
+const context = (cwd = root, gitBranch = 'main') => ({ timestamp: stamp(), cwd, gitBranch, sessionId })
+const user = (uuid: string, content: unknown, extra: object = {}) => ({ type: 'user', uuid, ...context(), message: { role: 'user', content }, ...extra })
+const use = (uuid: string, id: string, name: string, input: object, cwd?: string, branch?: string) => ({
+  type: 'assistant', uuid, ...context(cwd, branch), message: { role: 'assistant', content: [{ type: 'tool_use', id, name, input }] },
+})
+const result = (uuid: string, id: string, toolUseResult: unknown, block: object = {}, extra: object = {}) => ({
+  type: 'user', uuid, ...context(), toolUseResult, permissionDecision: { decision: 'accept' },
+  message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: typeof toolUseResult === 'string' ? toolUseResult : '', ...block }] }, ...extra,
+})
+
+/** One of everything the audit found missing, in the shapes the host writes. */
+function mainTranscript() {
+  return [
+    user('m1', 'Build the booking page.', { origin: { kind: 'human' } }),
+    { type: 'assistant', uuid: 'm2', ...context(), message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'hidden' }, { type: 'text', text: 'I will start with the schema.\nThen the page.' }] } },
+    use('m3', 'toolu_read', 'Read', { file_path: '/work/app/src/schema.ts' }),
+    result('m4', 'toolu_read', { type: 'text', file: {} }),
+    use('m5', 'toolu_test', 'Bash', { command: 'bun test tests/booking.test.ts 2>&1 | tail -5', description: 'Run the booking tests' }),
+    result('m6', 'toolu_test', 'Error: Exit code 1', { is_error: true, content: 'Error: Exit code 1\n1 fail' }),
+    use('m7', 'toolu_edit', 'Edit', { file_path: '/work/app/src/booking.ts', old_string: 'const a = 1', new_string: 'const a = 2' }),
+    result('m8', 'toolu_edit', { filePath: '/work/app/src/booking.ts', structuredPatch: [{ oldStart: 3, oldLines: 1, newStart: 3, newLines: 1, lines: ['-const a = 1', '+const a = 2'] }] }),
+    use('m9', 'toolu_commit', 'Bash', { command: `cd ${worktree} && git commit -m "Add booking"` }),
+    result('m10', 'toolu_commit', { stdout: '[rdy-12-booking 3c6c2a8] Add booking\n 1 file changed, 1 insertion(+), 1 deletion(-)', stderr: '', interrupted: false }),
+    use('q1', 'toolu_quiet', 'Bash', { command: 'git add src && git commit -q -m "Tidy the schema (v2)" && git log --oneline -1' }),
+    result('q2', 'toolu_quiet', { stdout: '48cf72b Tidy the schema (v2)', stderr: '', interrupted: false }),
+    use('q3', 'toolu_amend', 'Bash', { command: 'git commit -q --amend --no-edit' }),
+    result('q4', 'toolu_amend', { stdout: '', stderr: '', interrupted: false }),
+    use('m11', 'toolu_ask', 'AskUserQuestion', { questions: [{ question: 'Which database?', options: [{ label: 'SQLite' }, { label: 'Postgres' }] }] }),
+    result('m12', 'toolu_ask', { questions: [{ question: 'Which database?' }], answers: { 'Which database?': 'SQLite' } }),
+    use('m13', 'toolu_agent', 'Agent', { description: 'Review the schema', subagent_type: 'stickler', prompt: 'Check the schema against the issue. ' + 'x'.repeat(3000) }),
+    result('m14', 'toolu_agent', { agentId: 'a1', status: 'completed', description: 'Review the schema', prompt: 'Check' }),
+    user('m15', '<task-notification>\n<task-id>a1</task-id>\n</task-notification>', { origin: { kind: 'task-notification' } }),
+    { type: 'pr-link', sessionId, prNumber: 7, prUrl: 'https://example.invalid/acme/app/pull/7', prRepository: 'acme/app', timestamp: stamp() },
+    use('m16', 'toolu_denied', 'Bash', { command: 'rm -rf build' }),
+    result('m17', 'toolu_denied', 'Permission denied', { is_error: true }, { permissionDecision: { decision: 'reject' } }),
+    user('m18', '[Request interrupted by user]'),
+    { type: 'system', subtype: 'compact_boundary', uuid: 'm19', ...context(), content: 'Conversation compacted' },
+    { type: 'custom-title', customTitle: 'Booking', sessionId },
+  ]
+}
+
+function subagentTranscript() {
+  return [
+    { ...user('s1', 'Check the schema against the issue. ' + 'x'.repeat(3000)), cwd: worktree, gitBranch: 'rdy-12-booking' },
+    use('s2', 'toolu_sub_edit', 'Write', { file_path: worktree + '/src/review.md', content: 'first line\nsecond line' }, worktree, 'rdy-12-booking'),
+    result('s3', 'toolu_sub_edit', { type: 'create', filePath: worktree + '/src/review.md', structuredPatch: [] }),
+    { type: 'assistant', uuid: 's4', ...context(worktree, 'rdy-12-booking'), message: { role: 'assistant', content: [{ type: 'text', text: 'The schema matches. ' + 'y'.repeat(3000) }] } },
+  ]
+}
+
+function fixture() {
+  const projectRoot = realpathSync(mkdtempSync(join(tmpdir(), 'historian-index-')))
+  const data = join(projectRoot, 'archive')
+  const host = join(projectRoot, 'host-store')
+  mkdirSync(join(host, sessionId, 'subagents'), { recursive: true })
+  const transcriptPath = join(host, sessionId + '.jsonl')
+  const main = mainTranscript()
+  writeFileSync(transcriptPath, jsonl(main))
+  writeFileSync(join(host, sessionId, 'subagents', 'agent-a1.jsonl'), jsonl(subagentTranscript()))
+  const identity = resolveProject(projectRoot, data)
+  return { data, host, transcriptPath, identity, request: { sessionId, host: 'claude' as const, transcriptPath } }
+}
+
+test('indexes one event for everything that happened, where it happened', () => {
+  const { data, identity, request } = fixture()
+  using database = openArchiveDatabase(data, identity.archiveId)
+  preserveSession(database, data, identity.archiveId, request)
+  indexSessions(database, data, identity.archiveId)
+  const events = readEvents(database)
+  const find = (key: string) => {
+    const event = events.find(candidate => candidate.id === sessionId + ':' + key)
+    if (!event) throw new Error('Missing event ' + key)
+    return { ...event, detail: event.detail ? JSON.parse(event.detail) : null }
+  }
+
+  // F09, F11: the person, a notification and the model are distinct, and each message appears once.
+  expect(find('m1')).toMatchObject({ kind: 'prompt', actor: 'human', body: 'Build the booking page.', branch: 'main', directory: root })
+  expect(find('m15')).toMatchObject({ kind: 'prompt', actor: 'notification' })
+  expect(find('m2')).toMatchObject({ kind: 'reply', actor: 'model', title: 'I will start with the schema.' })
+  expect(find('m2').body).not.toContain('hidden')
+  expect(events.filter(event => event.kind === 'reply' && event.agent_id === null)).toHaveLength(1)
+
+  // F01: a read is an event too.
+  expect(find('toolu_read')).toMatchObject({ kind: 'tool', tool: 'Read', outcome: 'success' })
+
+  // F02, F03: the whole command, and its failure with the message.
+  expect(find('toolu_test')).toMatchObject({ kind: 'command', outcome: 'error', body: 'bun test tests/booking.test.ts 2>&1 | tail -5', title: 'Run the booking tests' })
+  expect(find('toolu_test').detail.output).toContain('1 fail')
+
+  // F06: the change itself.
+  expect(find('toolu_edit')).toMatchObject({ kind: 'edit', title: '/work/app/src/booking.ts', outcome: 'success' })
+  expect(find('toolu_edit').body).toContain('+const a = 2')
+
+  // F05, F07: the commit carries its ID and branch, and the command its real directory.
+  expect(find('toolu_commit')).toMatchObject({ kind: 'command', directory: worktree, branch: null })
+  expect(find('toolu_commit:commit:3c6c2a8')).toMatchObject({ kind: 'commit', commit_id: '3c6c2a8', branch: 'rdy-12-booking', title: 'Add booking', parent_id: sessionId + ':toolu_commit' })
+  expect(find('toolu_quiet:commit:48cf72b')).toMatchObject({ kind: 'commit', commit_id: '48cf72b', title: 'Tidy the schema (v2)', branch: 'main', directory: root })
+  expect(find('toolu_amend:commit:unprinted')).toMatchObject({ kind: 'commit', commit_id: null, title: 'Commit (message not on the command line)' })
+  expect(find('pull-request:https://example.invalid/acme/app/pull/7')).toMatchObject({ kind: 'pull_request', title: 'acme/app#7' })
+
+  // F04: the question and the answer chosen.
+  expect(find('toolu_ask')).toMatchObject({ kind: 'question', outcome: 'answered', title: 'Which database?' })
+  expect(find('toolu_ask').body).toContain('→ SQLite')
+
+  // F10, F12: a subagent start carries its description, type and whole brief, and links to the child.
+  const spawn = find('toolu_agent')
+  expect(spawn).toMatchObject({ kind: 'subagent', tool: 'stickler', title: 'Review the schema' })
+  expect(spawn.body.length).toBeGreaterThan(3000)
+  expect(spawn.detail.childAgentId).toBe('a1')
+  expect(find('s1')).toMatchObject({ kind: 'prompt', actor: 'coordinator', agent_id: 'a1', directory: worktree, branch: 'rdy-12-booking' })
+  expect(find('s4')).toMatchObject({ kind: 'reply', actor: 'agent', agent_id: 'a1' })
+  expect(find('s4').body.length).toBeGreaterThan(3000)
+  expect(find('toolu_sub_edit')).toMatchObject({ kind: 'edit', agent_id: 'a1', directory: worktree, branch: 'rdy-12-booking' })
+  expect(find('toolu_sub_edit').body).toBe('+first line\n+second line')
+
+  expect(find('toolu_denied')).toMatchObject({ kind: 'command', outcome: 'denied' })
+  expect(find('m18')).toMatchObject({ kind: 'interruption', actor: 'human' })
+  expect(find('m19')).toMatchObject({ kind: 'compaction' })
+
+  // R18: nothing else, and nothing left without a result.
+  expect(events).toHaveLength(21)
+  expect(events.filter(event => event.outcome === 'unknown' || event.outcome === 'pending')).toHaveLength(0)
+})
+
+test('indexes only new lines, completes an earlier call, and rebuilds to the same rows', () => {
+  const { data, transcriptPath, identity, request } = fixture()
+  using database = openArchiveDatabase(data, identity.archiveId)
+  preserveSession(database, data, identity.archiveId, request)
+  expect(indexSessions(database, data, identity.archiveId)).toEqual({ files: 2, events: 21 })
+  expect(indexSessions(database, data, identity.archiveId)).toEqual({ files: 0, events: 0 })
+
+  // A call whose result has not arrived is pending; a half-written line waits for its newline.
+  const late = JSON.stringify(result('n3', 'toolu_late', { stdout: 'built', stderr: '', interrupted: false }))
+  appendFileSync(transcriptPath, jsonl([use('n1', 'toolu_late', 'Bash', { command: 'bun run build' })]) + late.slice(0, 40))
+  preserveSession(database, data, identity.archiveId, request)
+  expect(indexSessions(database, data, identity.archiveId)).toEqual({ files: 1, events: 1 })
+  expect(readEvents(database).find(event => event.id.endsWith(':toolu_late'))).toMatchObject({ outcome: 'pending' })
+
+  appendFileSync(transcriptPath, late.slice(40) + '\n')
+  preserveSession(database, data, identity.archiveId, request)
+  indexSessions(database, data, identity.archiveId)
+  const incremental = readEvents(database)
+  expect(incremental.find(event => event.id.endsWith(':toolu_late'))).toMatchObject({ outcome: 'success' })
+
+  indexSessions(database, data, identity.archiveId, { rebuild: true })
+  expect(readEvents(database)).toEqual(incremental)
+})
+
+test('indexes a Codex session with as many turn completions as starts', () => {
+  const projectRoot = realpathSync(mkdtempSync(join(tmpdir(), 'historian-index-codex-')))
+  const data = join(projectRoot, 'archive')
+  const rollout = join(projectRoot, 'rollout.jsonl')
+  const at = () => stamp()
+  writeFileSync(rollout, jsonl([
+    { timestamp: at(), ordinal: 0, type: 'session_meta', payload: { id: 'codex-session', cwd: '/work/app' } },
+    { timestamp: at(), ordinal: 1, type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } },
+    { timestamp: at(), ordinal: 2, type: 'response_item', payload: { type: 'message', role: 'user', id: 'u1', content: [{ type: 'input_text', text: 'Fix the failing test.' }] } },
+    { timestamp: at(), ordinal: 3, type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'call_1', name: 'exec_command', input: JSON.stringify({ cmd: 'bun test', workdir: '/work/app/packages/api' }) } },
+    { timestamp: at(), ordinal: 4, type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'call_1', output: JSON.stringify({ output: '2 fail', metadata: { exit_code: 1 } }) } },
+    { timestamp: at(), ordinal: 5, type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'call_2', name: 'apply_patch', input: '*** Begin Patch\n*** Update File: src/a.ts\n-old\n+new\n*** End Patch' } },
+    { timestamp: at(), ordinal: 6, type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'call_2', output: 'Exit code: 0\nWall time: 0.1 seconds\nOutput:\nSuccess' } },
+    { timestamp: at(), ordinal: 7, type: 'response_item', payload: { type: 'message', role: 'assistant', id: 'a1', content: [{ type: 'output_text', text: 'Fixed.' }] } },
+    { timestamp: at(), ordinal: 8, type: 'event_msg', payload: { type: 'task_complete', turn_id: 't1', last_agent_message: 'Fixed.' } },
+  ]))
+  const identity = resolveProject(projectRoot, data)
+  using database = openArchiveDatabase(data, identity.archiveId)
+  preserveSession(database, data, identity.archiveId, { sessionId: 'codex:codex-session', host: 'codex', transcriptPath: rollout })
+  indexSessions(database, data, identity.archiveId)
+  const events = readEvents(database)
+  expect(events.map(event => [event.kind, event.actor, event.outcome])).toEqual([
+    ['turn.start', 'host', null], ['prompt', 'human', null], ['command', 'model', 'error'], ['edit', 'model', 'success'],
+    ['reply', 'model', null], ['turn.complete', 'host', 'completed'],
+  ])
+  expect(events[2]).toMatchObject({ body: 'bun test', directory: '/work/app/packages/api' })
+  expect(JSON.parse(events[2]?.detail ?? '{}')).toMatchObject({ exitCode: 1, output: '2 fail' })
+  expect(events[3]?.body).toContain('+new')
+  expect(events.filter(event => event.kind === 'turn.start')).toHaveLength(events.filter(event => event.kind === 'turn.complete').length)
+})
