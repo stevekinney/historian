@@ -3,10 +3,13 @@ import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
 import { z } from 'zod'
 import { excerpt } from '../plugin/hooks/capture-policy.ts'
+import { recordKinds } from './record-artifact.ts'
 import { effectiveRevision, getHistory, historyFilters, historyReferenceInScope, recordProvenance, searchHistory } from './history-lookup.ts'
 
 export const artifactInput = historyFilters.omit({ offset: true }).extend({
-  kind: z.enum(['retrospective', 'decision-map']).default('retrospective'),
+  kind: z.enum(['retrospective', 'decision-map', ...recordKinds]).default('retrospective'),
+  repository: z.string().min(1).max(4096).optional(),
+  branch: z.string().min(1).max(256).optional(),
   includeImages: z.boolean().default(false),
   preview: z.boolean().default(false),
   snapshot: z.string().regex(/^[a-f0-9]{64}$/).optional(),
@@ -29,7 +32,7 @@ type Media = { id: string; name: string; sha256: string; bytes: Uint8Array }
 type Provenance = ReturnType<typeof recordProvenance>
 export type ArtifactEvidence = { id: string; text: string; provenance: Provenance; attributedTo: string | null }
 export type ArtifactData = {
-  kind: ArtifactInput['kind']; entries: ArtifactEntry[]; edges: ArtifactEdge[]; episodes: ArtifactEpisode[]
+  kind: 'retrospective' | 'decision-map'; entries: ArtifactEntry[]; edges: ArtifactEdge[]; episodes: ArtifactEpisode[]
   evidence: ArtifactEvidence[]; omissions: string[]; gaps: number; pending: number
   media: Omit<Media, 'bytes'>[]
 }
@@ -195,7 +198,7 @@ export function artifactSnapshot(database: Database, input: ArtifactInput, page 
   const files = [...media.values()]
   const relationships = [...edges.values()]
   const data: ArtifactData = {
-    kind: input.kind, entries, edges: relationships, episodes: groupEpisodes(entries, relationships, claims, evidence),
+    kind: input.kind === 'decision-map' ? 'decision-map' : 'retrospective', entries, edges: relationships, episodes: groupEpisodes(entries, relationships, claims, evidence),
     evidence: [...evidence.values()],
     omissions: [...omissions], gaps, pending, media: files.map(({ bytes: _bytes, ...metadata }) => metadata),
   }

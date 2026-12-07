@@ -109,6 +109,8 @@ An interactive prompt such as “Please record this decision in Historian: Use S
 
 Ask `/historian:retrospective` for a narrative or `/historian:decision-map` for a graph. You can select a topic, date range, worktree, or session. The skill previews the selection and asks before writing the bundle. Images are excluded unless you request them.
 
+Ask `/historian:timeline` for a chart of the project's development with its commits, pull requests, merges, notes, and failures marked. Ask `/historian:build-guide` for a step-by-step account of how it was built: one step for each request you typed, with the questions, changes, commands, and commits that followed. Ask `/historian:obstacle-review` for what slowed the work down: failures grouped by cause, commands that failed repeatedly, files reworked, interruptions, and denied actions. All three read the full record of events, cover the whole range you select, and cite event IDs that `get_event` opens. Each states what its counts mean. They make no model request: the skill writes any narrative from the export, in the session where you asked.
+
 Ask `/historian:process-retrospective` what to improve about intake, plan review, design, or code review. For example, ask which findings from the last month could have been caught earlier. The review cites observed cases, labels hypotheses and missing evidence, and proposes changes with success measures. Ask for an evidence bundle when you want to share the supporting history.
 
 Open `index.html` from the returned folder for a local timeline, graph, and evidence view. The same folder contains Markdown, structured data, and a checksum manifest. Save its manifest ID to reopen and verify that frozen selection later.
@@ -155,6 +157,7 @@ Launch the built or installed `dist/historian` with arguments `serve owner` usin
 | Read the full record | `search_events` finds prompts, replies, commands, edits, commits, questions, subagents, and failures. `get_event` opens one. |
 | Read evidence | `search_history` accepts project scope filters. Pass the same filters to `get_history` when opening a citation. |
 | Record evidence | `record_note` and `save_image` preserve manual owner provenance. Images can use a project-relative path or base64 bytes. |
+| Export a timeline, guide, or obstacle review | `generate_artifact` with `kind: timeline`, `guide`, or `obstacles` reads the event index over `from`, `to`, `session`, `repository`, and `branch`. |
 | Generate or open an export | `generate_artifact` writes under the archive's `exports/` directory. Pass `open: true` to request the local browser opener. Pass `snapshot` with its manifest ID to replay a frozen bundle. |
 | Review past work | `list_process_experiments` returns measures and outcome IDs. Use `record_process_review` to save findings and `manage_process_review` to list, read, save an experiment, or record an outcome. |
 | Read usage after a session | `get_usage` accepts `session` and a half-open epoch-millisecond window `from` and `to`. Use the native Claude session ID or a Codex ID prefixed with `codex:`. |

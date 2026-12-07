@@ -360,7 +360,7 @@ export function indexSessions(database: Database, dataDirectory: string, archive
           const escaped = subject.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
           const commit = subject ? new RegExp('^([0-9a-f]{7,40}) ' + escaped, 'm').exec(update.output)?.[1] ?? null : null
           const result = insert.run(id + ':commit:' + (commit ?? 'unprinted'), file.session_id, file.relative_path, update.key, sequence, command.occurred_at,
-            'commit', 'tool', agent, 'git', 'success', command.directory, command.branch, commit, id, short(subject) || 'Commit (message not on the command line)', subject, null)
+            'commit', 'tool', agent, 'git', 'success', command.directory, command.branch, commit, id, short(subject) || (/\s--amend\b/.test(command.body) ? 'Amend the previous commit' : 'Commit (message not on the command line)'), subject, null)
           summary.events += Number(result.changes)
         }
       }
@@ -454,8 +454,39 @@ function summarize(row: EventRow, excludedPaths: readonly string[]) {
  * Historian's own tool calls are left out unless asked for by tool, so a search never matches an earlier search.
  */
 export function searchEvents(database: Database, input: unknown, excludedPaths: readonly string[] = []) {
+  const { rows, next } = eventPage(database, eventFilters.parse(input))
+  return {
+    matches: rows.map(row => ({ ...summarize(row, excludedPaths), excerpt: projectExcerpt(row.body, excludedPaths, 320) })),
+    next,
+  }
+}
+
+export type RecordedEvent = ReturnType<typeof summarize> & { body: string; error: string | null; answers: string | null }
+
+/**
+ * Reads every event a selection matches, oldest first, already redacted. An export reads the record through this,
+ * so it applies the same filters as search and nothing verbatim reaches a file meant to be shared.
+ */
+export function* eachEvent(database: Database, input: unknown, excludedPaths: readonly string[] = [], bodyBytes = 2048): Generator<RecordedEvent> {
+  let after: string | undefined
+  do {
+    const { rows, next } = eventPage(database, eventFilters.parse({ ...record(input), order: 'oldest', limit: 500, after }))
+    for (const row of rows) {
+      const detail = row.detail ? record(JSON.parse(row.detail)) : {}
+      const failed = row.outcome === 'error' || row.outcome === 'denied'
+      yield {
+        ...summarize(row, excludedPaths),
+        body: projectExcerpt(row.body, excludedPaths, bodyBytes),
+        error: failed && text(detail.output) ? projectExcerpt(text(detail.output), excludedPaths, 400) : null,
+        answers: detail.answers ? projectExcerpt(Object.values(record(detail.answers)).map(String).join('; '), excludedPaths, 400) : null,
+      }
+    }
+    after = next ?? undefined
+  } while (after)
+}
+
+function eventPage(database: Database, filters: z.infer<typeof eventFilters>) {
   initializeEventIndex(database)
-  const filters = eventFilters.parse(input)
   const newest = filters.order === 'newest'
   const [afterTime, afterRow] = (filters.after ?? '').split(':').map(Number)
   const rows = database.query<EventRow, Record<string, string | number | null>>(`
@@ -484,10 +515,7 @@ export function searchEvents(database: Database, input: unknown, excludedPaths: 
   })
   const page = rows.slice(0, filters.limit)
   const last = page.at(-1)
-  return {
-    matches: page.map(row => ({ ...summarize(row, excludedPaths), excerpt: projectExcerpt(row.body, excludedPaths, 320) })),
-    next: rows.length > filters.limit && last ? `${last.occurred_at}:${last.rowid}` : null,
-  }
+  return { rows: page, next: rows.length > filters.limit && last ? `${last.occurred_at}:${last.rowid}` : null }
 }
 
 /** Reads one event in full, a bounded window at a time, with the events it produced. */

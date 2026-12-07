@@ -7,6 +7,10 @@
 - `manage status` reports preserved sessions, files, and bytes.
 - Index every prompt, reply, command, edit, commit, pull request, question, answer, subagent, and failure from the preserved transcripts, with the directory and branch where each happened. `manage index rebuild` rebuilds the index from the preserved files.
 - Search the full record with the `search_events` MCP tool: full-text search with filters for kind, actor, tool, outcome, repository, directory, branch, agent, session, and time, and pagination to the end of the history. Open one event in full with `get_event`. Results are redacted. The archive is not.
+- Export a project timeline with `/historian:timeline`: activity by hour, with every commit, pull request, merge, note, and failure marked and linked to its event.
+- Export a step-by-step record of how a project was built with `/historian:build-guide`: one step for each request, citing its commands, changes, questions, and commits.
+- Export an obstacle review with `/historian:obstacle-review`: failures grouped by cause, commands that failed repeatedly, files reworked, interruptions, and denied actions, with counts and citations.
+- These exports cover the whole selected range. Markdown exports no longer contain HTML entities.
 - Name the repository each event ran in, including work in other repositories and linked worktrees.
 - Index a forked or resumed session's inherited history once, under the session it came from.
 

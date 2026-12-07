@@ -185,7 +185,7 @@ export async function serveHistorian(dataDirectory: string, profile: 'owner' | '
     }, ({ historianBinding, ...selection }) => invoke('get_history', historianBinding,
       (archive, token) => archive.read('get_history', token, selection)))
     server.registerTool('generate_artifact', {
-      description: 'Preview or publish an offline history bundle. Set includeImages explicitly and use snapshot to replay a frozen export.',
+      description: 'Preview or publish an offline bundle. Kinds timeline, guide and obstacles are built from the full record of events and accept from, to, session, repository and branch. Kinds retrospective and decision-map are built from notes and decisions. Set includeImages explicitly and use snapshot to replay a frozen export.',
       inputSchema: { ...artifactInput.shape, historianBinding: binding, open: z.boolean().optional() },
     }, ({ historianBinding, open, ...selection }) => invoke('generate_artifact', historianBinding,
       async (archive, token) => {

@@ -10,7 +10,7 @@ const toolNames = [
   'mcp__plugin_historian_historian__record_note',
   'mcp__plugin_historian_historian__save_image',
   'mcp__plugin_historian_historian__search_history',
-  'mcp__plugin_historian_historian__get_usage',
+  /^mcp__plugin_historian_historian__get_usage$/,
   'mcp__plugin_historian_historian__get_history',
   'mcp__plugin_historian_historian__generate_artifact',
   /^mcp__plugin_historian_historian__record_process_review$/,

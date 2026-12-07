@@ -1,5 +1,6 @@
 import { artifactInput, artifactSnapshot, portableText } from './artifact-snapshot.ts'
-import { readArtifact, replayArtifact, writeArtifact } from './artifact-renderer.ts'
+import { readArtifact, replayArtifact, writeArtifact, writeRecordArtifact } from './artifact-renderer.ts'
+import { buildRecord, recordKinds, type RecordNote } from './record-artifact.ts'
 import { assertRecord, getHistory, historyFilters, historySelection, noteMetadata, readHistory, searchHistory, type HistoryFilters, type NoteMetadata } from './history-lookup.ts'
 import { advanceSynthesis, authorizeSynthesis, initializeSynthesis, synthesisCommand, synthesisSummary } from './synthesis.ts'
 import { createHash, randomUUID } from 'node:crypto'
@@ -249,8 +250,23 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
           throw new ArchiveError('historian_context_unavailable')
         }
         database.run('DELETE FROM bindings WHERE token = ?', [token ?? ''])
-        return selection.snapshot ? null : artifactSnapshot(database, selection)
+        if (selection.snapshot) return null
+        const kind = recordKinds.find(candidate => candidate === selection.kind)
+        if (!kind) return artifactSnapshot(database, selection)
+        // Notes people recorded are milestones too. They live beside the event index, so read every one in the range.
+        const notes: RecordNote[] = []
+        for (let offset: number | null = 0; offset !== null;) {
+          const found = searchHistory(database, historyFilters.parse({ from: selection.from, to: selection.to, session: selection.session, limit: 100, offset }))
+          for (const match of found.matches) if (match.kind === 'note') notes.push({ id: match.id, at: match.recorded_at, session: match.session_id, text: match.excerpt })
+          offset = found.nextOffset
+        }
+        return buildRecord(database, kind, selection, settings().excludedPaths, notes)
       })
+      const archiveDirectory = () => realpathSync(dirname(archiveFilename(dataDirectory, identity.archiveId)))
+      if (snapshot && 'cited' in snapshot) {
+        if (selection.preview) return { count: snapshot.counts.events, counts: snapshot.counts, range: snapshot.range, repositories: snapshot.repositories, images: 0, omissions: [] }
+        return { ...writeRecordArtifact(archiveDirectory(), identity.archiveId, snapshot), counts: snapshot.counts }
+      }
       if (!snapshot && selection.snapshot) {
         const directory = realpathSync(dirname(archiveFilename(dataDirectory, identity.archiveId)))
         const previous = join(identity.projectRoot, 'historian-exports')
