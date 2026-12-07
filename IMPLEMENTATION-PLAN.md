@@ -204,6 +204,22 @@ The names below are planned paths and commands for a new project. The implementa
 
 The host contract and archive fixture can proceed independently once the event envelope is agreed. Capture integrates those two slices. Synthesis and attachments can then proceed in parallel against the same persisted fixture. Export work can start with the fixture, but its acceptance requires real capture, synthesis and attachment receipts. The host-contract slice uses a temporary receipt store to test binding independently of the archive. The archive slice replaces that fixture with the production writer at integration. Complete the `generate_artifact` MCP operation in the reader slice. One integration owner owns the fixture, the packaged installation, and the end-to-end receipt.
 
+### Full-record overhaul
+
+The owner decisions and finding IDs are in the requirements. The preserved transcript is the only source. Every derived row is keyed by the transcript message ID or tool-call ID the archive already uses, so the index can be dropped and rebuilt. Lifecycle hooks keep only what a transcript cannot supply: the turn binding for explicit notes and images, and the signal that a session started or ended. Each slice is one pull request with tests written first against a synthetic transcript fixture that contains every event type.
+
+| Slice | Deliverable and binary exit condition | Closes |
+| --- | --- | --- |
+| Preservation | A `preserve` command copies a session's transcript, subagent transcripts, stored tool results, and workflow files into the archive using the path the host supplies. It appends only new bytes, runs at session end within the host's time limit, and catches up at the next session start. The same command backfills existing sessions for a project that has an archive. Pause and purge cover the files. `bun test tests/preserve.test.ts` passes. | R17, F23 |
+| Event index | An `index` command parses preserved Claude Code and Codex transcripts into an events table with typed columns and a full-text index. `bun test tests/event-index.test.ts` passes, including a rebuild that yields identical rows. | R18, R19, F01 to F12, F20 |
+| Search | `search_history` and `get_history` read the event index with the R20 filters and unbounded pagination. `bun test tests/mcp.test.ts` passes. | R20, F13 |
+| Artifacts | Exports read the event index, include the whole selected range, mark milestones, and add the guide and obstacle review. `bun test tests/exports.test.ts` and `bun run verify:offline-reader` pass. | R21, F14, F15, F16 |
+| Synthesis on demand | The background worker, job tables, and daily allowance are removed. Artifact generation requests synthesis per episode. `bun test tests/synthesis.test.ts` passes. | R06, F17, F18 |
+| Status and lineage | Status reconciles each session's preserved transcript with its indexed events, and names other archives for the same project path. `bun test tests/archive.test.ts` passes. | F19, F21 |
+| Release | Privacy notes and the README describe verbatim local storage. A release is published and installed in the opted-in projects after the owner confirms. | R05, F22 |
+
+Preservation comes first because every later slice reads its output. The event index follows. Search, artifacts, synthesis, and status can then proceed in parallel. The host-contract, clean-install, and release verifications run in continuous integration, never on the owner's machine.
+
 ### Install rehearsal
 
 Use a local marketplace named `stevekinney` pointing at the packaged plugin named `historian`. Supply a disposable `CLAUDE_CONFIG_DIR` to the test process and use throwaway clones. Register the marketplace once with `claude plugin marketplace add <absolute-marketplace-directory>`. From clone A run `claude plugin install historian@stevekinney --scope project`; start fresh sessions in A and B to check enablement. Then run `claude plugin install historian@stevekinney --scope user`, restart both sessions, and repeat the isolation and overlap assertions. Exercise local overrides and uninstall in the same isolated environment, then reinstall and reopen the previous archive. Keep publication and production account settings outside the rehearsal. [Plugin installation](https://code.claude.com/docs/en/plugins/install) · [Marketplace authoring](https://code.claude.com/docs/en/plugins/create-marketplace)
