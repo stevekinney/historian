@@ -20,8 +20,17 @@ type Draft = Omit<IndexedEvent, 'session_id' | 'source_file' | 'sequence' | 'age
 type Update = { key: string; outcome: string; output: string; extra?: Record<string, unknown>; body?: string }
 type Json = Record<string, unknown>
 
+const ready = new WeakSet<Database>()
+
 /** Installs the derived index. Every row can be rebuilt from the preserved transcripts. */
 export function initializeEventIndex(database: Database) {
+  if (ready.has(database)) return
+  // The index is derived, so one built by an earlier layout is dropped and read again from the preserved files.
+  const columns = database.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('events')`).all().map(column => column.name)
+  const searchable = database.query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE name = 'events_text'`).get()
+  if (columns.length && (!columns.includes('repository') || !searchable)) {
+    database.exec('DROP TABLE IF EXISTS events_text; DROP TABLE IF EXISTS events; DROP TABLE IF EXISTS indexed_files;')
+  }
   initializePreservation(database)
   database.exec(`
     CREATE TABLE IF NOT EXISTS events (
@@ -33,6 +42,7 @@ export function initializeEventIndex(database: Database) {
     CREATE INDEX IF NOT EXISTS events_time ON events (occurred_at, session_id, sequence);
     CREATE INDEX IF NOT EXISTS events_session ON events (session_id, source_file, sequence);
     CREATE INDEX IF NOT EXISTS events_kind ON events (kind, outcome);
+    CREATE INDEX IF NOT EXISTS events_source ON events (source_id);
     CREATE VIRTUAL TABLE IF NOT EXISTS events_text USING fts5(title, body, content='events', content_rowid='rowid', tokenize='unicode61');
     CREATE TRIGGER IF NOT EXISTS events_text_insert AFTER INSERT ON events BEGIN
       INSERT INTO events_text (rowid, title, body) VALUES (new.rowid, new.title, new.body);
@@ -51,6 +61,7 @@ export function initializeEventIndex(database: Database) {
       PRIMARY KEY (session_id, relative_path)
     );
   `)
+  ready.add(database)
 }
 
 const text = (value: unknown) => typeof value === 'string' ? value : ''
@@ -281,6 +292,7 @@ export function indexSessions(database: Database, dataDirectory: string, archive
     UPDATE events SET outcome = ?, body = coalesce(?, body),
       detail = json_patch(coalesce(detail, '{}'), ?)
     WHERE id = ?`)
+  const callOf = database.query<{ id: string }, [string]>(`SELECT id FROM events WHERE source_id = ? AND kind != 'commit' LIMIT 1`)
   const commandOf = database.query<{ kind: string; body: string; directory: string | null; branch: string | null; occurred_at: number }, [string]>(
     'SELECT kind, body, directory, branch, occurred_at FROM events WHERE id = ?')
   const holds = database.query<{ held: number }, [string, string]>(
@@ -331,9 +343,15 @@ export function indexSessions(database: Database, dataDirectory: string, archive
         }
         for (const update of parsed.updates) {
           const output = update.output.length > outputLimit ? update.output.slice(0, outputLimit) : update.output
-          const id = file.session_id + ':' + update.key
-          complete.run(update.outcome, update.body ?? null,
-            JSON.stringify({ ...update.extra, output, outputLength: update.output.length }), id)
+          const patch = JSON.stringify({ ...update.extra, output, outputLength: update.output.length })
+          let id = file.session_id + ':' + update.key
+          if (!complete.run(update.outcome, update.body ?? null, patch, id).changes) {
+            // A fork can receive the result of a call its parent made, and that call's event belongs to the parent.
+            const inherited = callOf.get(update.key)?.id
+            if (!inherited) continue
+            id = inherited
+            complete.run(update.outcome, update.body ?? null, patch, id)
+          }
           if (update.outcome !== 'success' || parsed.drafts.some(draft => draft.kind === 'commit' && draft.parent_id === update.key)) continue
           // A quiet commit prints nothing, so its subject comes from the command and its ID from any log line that repeats it.
           const command = commandOf.get(id)
@@ -378,23 +396,22 @@ function resolveRepositories(database: Database, limit = 400) {
     SELECT DISTINCT directory FROM events
     WHERE directory IS NOT NULL AND directory NOT IN (SELECT directory FROM event_directories) LIMIT ?
   `).all(limit)
+  // Ask Git before opening the write, so a slow repository never holds the archive's lock.
+  const resolved = unresolved.map(({ directory }) => {
+    let path = directory.startsWith('~') ? join(homedir(), directory.slice(1)) : directory
+    // A removed worktree often sat inside its repository, so ask from the nearest folder that still exists.
+    while (isAbsolute(path) && path !== dirname(path) && !existsSync(path)) path = dirname(path)
+    if (!isAbsolute(path) || !existsSync(path)) return { directory, repository: null }
+    const git = spawnSync('git', ['--no-optional-locks', '-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      encoding: 'utf8', timeout: 2000, env: { ...process.env, LC_ALL: 'C' },
+    })
+    const common = git.status === 0 ? git.stdout.trim() : ''
+    // Linked worktrees share one common directory, so they resolve to the repository they belong to.
+    return { directory, repository: common ? common.endsWith('/.git') ? dirname(common) : common : null }
+  })
   const save = database.prepare('INSERT OR IGNORE INTO event_directories VALUES (?, ?)')
   database.transaction(() => {
-    for (const { directory } of unresolved) {
-      let path = directory.startsWith('~') ? join(homedir(), directory.slice(1)) : directory
-      let repository: string | null = null
-      // A removed worktree often sat inside its repository, so ask from the nearest folder that still exists.
-      while (isAbsolute(path) && path !== dirname(path) && !existsSync(path)) path = dirname(path)
-      if (isAbsolute(path) && existsSync(path)) {
-        const git = spawnSync('git', ['--no-optional-locks', '-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
-          encoding: 'utf8', timeout: 2000, env: { ...process.env, LC_ALL: 'C' },
-        })
-        const common = git.status === 0 ? git.stdout.trim() : ''
-        // Linked worktrees share one common directory, so they resolve to the repository they belong to.
-        if (common) repository = common.endsWith('/.git') ? dirname(common) : common
-      }
-      save.run(directory, repository)
-    }
+    for (const { directory, repository } of resolved) save.run(directory, repository)
     database.exec(`UPDATE events SET repository = (SELECT repository FROM event_directories WHERE event_directories.directory = events.directory)
       WHERE directory IS NOT NULL AND repository IS NULL`)
   })
@@ -432,7 +449,10 @@ function summarize(row: EventRow, excludedPaths: readonly string[]) {
   }
 }
 
-/** Finds events by what they are. Text leaves the archive only after redaction and path exclusions. */
+/**
+ * Finds events by what they are. Text leaves the archive only after redaction and path exclusions.
+ * Historian's own tool calls are left out unless asked for by tool, so a search never matches an earlier search.
+ */
 export function searchEvents(database: Database, input: unknown, excludedPaths: readonly string[] = []) {
   initializeEventIndex(database)
   const filters = eventFilters.parse(input)
@@ -443,6 +463,7 @@ export function searchEvents(database: Database, input: unknown, excludedPaths: 
     WHERE ($query IS NULL OR events.rowid IN (SELECT rowid FROM events_text WHERE events_text MATCH $query))
       AND ($kind IS NULL OR kind = $kind) AND ($actor IS NULL OR actor = $actor)
       AND ($tool IS NULL OR tool = $tool) AND ($outcome IS NULL OR outcome = $outcome)
+      AND ($tool IS NOT NULL OR tool IS NULL OR tool NOT LIKE 'mcp!_!_plugin!_historian!_%' ESCAPE '!')
       AND ($repository IS NULL OR repository = $repository)
       AND ($directory IS NULL OR directory = $directory OR directory LIKE $directoryPrefix ESCAPE '!')
       AND ($branch IS NULL OR branch = $branch) AND ($agent IS NULL OR agent_id = $agent)

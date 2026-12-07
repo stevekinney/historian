@@ -196,6 +196,7 @@ test('indexes a Codex session with as many turn completions as starts', () => {
 test('searches the full record by words and by what each event is, a page at a time', () => {
   const { data, identity, request, transcriptPath } = fixture()
   using database = openArchiveDatabase(data, identity.archiveId)
+  appendFileSync(transcriptPath, jsonl([use('h1', 'toolu_self', 'mcp__plugin_historian_historian__search_events', { query: 'booking tests' })]))
   const many = Array.from({ length: 130 }, (_, index) => [
     use('n' + index, 'toolu_many' + index, 'Bash', { command: `echo step-${index} API_KEY=sk-ant-abcdefghijklmnop` }),
     result('r' + index, 'toolu_many' + index, { stdout: 'step-' + index, stderr: '', interrupted: false }),
@@ -210,6 +211,7 @@ test('searches the full record by words and by what each event is, a page at a t
   expect(ids({ query: 'booking tests' })).toEqual(['toolu_test'])
   expect(ids({ query: 'schema (v2)' })).toEqual(['toolu_quiet', 'toolu_quiet:commit:48cf72b'])
   expect(ids({ query: 'nothing-like-this' })).toEqual([])
+  expect(ids({ tool: 'mcp__plugin_historian_historian__search_events' })).toEqual(['toolu_self'])
 
   // R20: each filter narrows on its own column.
   expect(ids({ outcome: 'error' })).toEqual(['toolu_test'])
@@ -307,7 +309,10 @@ test('indexes a forked session\'s inherited history once, under the session it c
     { ...use(uuid, id, 'Bash', { command: 'echo forked' }), sessionId: session },
     { ...result(uuid + 'r', id, { stdout: 'forked', stderr: '', interrupted: false }), sessionId: session },
   ])
-  writeFileSync(join(host, fork + '.jsonl'), inherited + own('f1', 'toolu_fork', fork))
+  // The parent stopped while one call was still running. Its result arrived only in the fork.
+  appendFileSync(transcriptPath, jsonl([use('p1', 'toolu_unfinished', 'Bash', { command: 'git commit -q -m "Late commit" && git log --oneline -1' })]))
+  const late = jsonl([{ ...result('f0', 'toolu_unfinished', { stdout: 'abc1234 Late commit', stderr: '', interrupted: false }), sessionId: fork }])
+  writeFileSync(join(host, fork + '.jsonl'), readFileSync(transcriptPath, 'utf8') + late + own('f1', 'toolu_fork', fork))
   // This one's parent was never preserved, so its inherited lines are the only copy and must be kept.
   writeFileSync(join(host, orphan + '.jsonl'), jsonl([{ ...use('o1', 'toolu_lost_parent', 'Bash', { command: 'echo parent' }), sessionId: 'not-preserved' }]) + own('o2', 'toolu_orphan', orphan))
   using database = openArchiveDatabase(data, identity.archiveId)
@@ -316,9 +321,36 @@ test('indexes a forked session\'s inherited history once, under the session it c
   }
   indexSessions(database, data, identity.archiveId)
   const events = readEvents(database)
-  expect(events.filter(event => event.session_id === sessionId)).toHaveLength(21)
-  expect(events.filter(event => event.session_id === fork).map(event => event.source_id)).toEqual(['toolu_fork'])
+  expect(events.filter(event => event.session_id === sessionId)).toHaveLength(22)
+  expect(events.find(event => event.id === sessionId + ':toolu_unfinished')).toMatchObject({ outcome: 'success' })
+  expect(events.filter(event => event.session_id === fork).map(event => [event.kind, event.source_id, event.commit_id, event.parent_id]))
+    .toEqual([['commit', 'toolu_unfinished', 'abc1234', sessionId + ':toolu_unfinished'], ['command', 'toolu_fork', null, null]])
   expect(events.filter(event => event.session_id === orphan).map(event => event.source_id)).toEqual(['toolu_lost_parent', 'toolu_orphan'])
   expect(new Set(events.map(event => event.source_id + event.kind)).size).toBe(events.length)
+  expect(events.filter(event => event.outcome === 'pending').map(event => event.source_id)).toEqual(['toolu_lost_parent'])
   expect(events.find(event => event.source_id === 'toolu_fork')).toMatchObject({ outcome: 'success' })
+})
+
+test('drops an index built by an earlier layout and reads it again from the preserved files', () => {
+  const { data, identity, request } = fixture()
+  {
+    using database = openArchiveDatabase(data, identity.archiveId)
+    preserveSession(database, data, identity.archiveId, request)
+    indexSessions(database, data, identity.archiveId)
+    // The layout the event index had before search: no repository column and no full-text table.
+    database.exec(`
+      DROP TABLE events; DROP TABLE events_text;
+      CREATE TABLE events (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, source_file TEXT NOT NULL, source_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL, occurred_at INTEGER NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL,
+        agent_id TEXT, tool TEXT, outcome TEXT, directory TEXT, branch TEXT, commit_id TEXT, parent_id TEXT,
+        title TEXT NOT NULL, body TEXT NOT NULL, detail TEXT
+      );
+      INSERT INTO events VALUES ('old', 'old', 'transcript.jsonl', 'old', 1, 1, 'prompt', 'human', NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'old', 'old', NULL);
+    `)
+  }
+  using database = openArchiveDatabase(data, identity.archiveId)
+  expect(readEvents(database)).toHaveLength(0)
+  expect(indexSessions(database, data, identity.archiveId).events).toBe(21)
+  expect(searchEvents(database, { query: 'booking tests' }).matches).toHaveLength(1)
 })
