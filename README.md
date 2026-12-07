@@ -131,6 +131,10 @@ To import sessions that ran before Historian was installed, name the host's tran
 
 Historian reads the preserved transcripts into an event index: one event for each prompt, reply, command, edit, commit, pull request, question and answer, subagent, and failure, with the directory and branch where it happened. The index updates whenever new bytes are stored. `manage index rebuild` discards it and reads every preserved transcript again, and `manage status` reports the indexed events and failures.
 
+`search_events` searches the index by words and by what an event is: its kind, actor, tool, outcome, repository, directory, branch, agent, session, and time. It returns up to 500 matches a call and a `next` value that continues from the last one, so a long history can be read to its end. `get_event` returns one event in full, with its output, the events it produced, and the transcript line it came from. Both redact credentials and excluded paths in what they return. The stored copy stays verbatim.
+
+An event's repository is the Git repository its directory belonged to when the event was first indexed. Linked worktrees resolve to the repository they belong to. A directory that no longer exists when an older session is imported has no repository, unless it sat inside one. A forked or resumed session's file starts with a copy of its parent's lines. Those events are indexed once, under the parent.
+
 The preserved copy is verbatim. See the [privacy notes](./PRIVACY.md) before backing up or sharing an archive directory. Pause stops preservation, and purge removes the preserved files.
 
 Open the Settings tab in `/historian:open` to pause or resume the archive, edit excluded paths, set the excerpt limit, or change the daily automatic synthesis allowance. Changes apply to Claude and Codex capture and to all linked worktrees using that archive. Read the same policy from either host with `manage status`.
@@ -148,6 +152,7 @@ Launch the built or installed `dist/historian` with arguments `serve owner` usin
 | Task | Tool |
 | --- | --- |
 | Check capture coverage | `get_status` returns policy, pending synthesis, and recent capture sessions. |
+| Read the full record | `search_events` finds prompts, replies, commands, edits, commits, questions, subagents, and failures. `get_event` opens one. |
 | Read evidence | `search_history` accepts project scope filters. Pass the same filters to `get_history` when opening a citation. |
 | Record evidence | `record_note` and `save_image` preserve manual owner provenance. Images can use a project-relative path or base64 bytes. |
 | Generate or open an export | `generate_artifact` writes under the archive's `exports/` directory. Pass `open: true` to request the local browser opener. Pass `snapshot` with its manifest ID to replay a frozen bundle. |

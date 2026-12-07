@@ -12,10 +12,10 @@ import { projectImage } from './project-image.ts'
 import { capturedReceiptSchema, captureSettings, projectExcerpt, type CaptureSettingsAction, type IncomingEvidence } from './capture-record.ts'
 import { archiveFilename, openArchiveDatabase, readCaptureSettings, writeCapture } from './archive-storage.ts'
 import { backfillSessions, initializePreservation, preservationStatus, purgePreservation } from './preserve.ts'
-import { eventIndexStatus, indexSessions, initializeEventIndex } from './event-index.ts'
+import { eventIndexStatus, getEvent, indexSessions, initializeEventIndex, searchEvents } from './event-index.ts'
 import { cleanReview, experimentHistoryInput, initializeProcessReviews, listProcessExperiments, processLedger, type ProcessAction, type ProcessReviewInput } from './process-review.ts'
 
-export const operation = z.enum(['record_note', 'save_image', 'search_history', 'get_history', 'generate_artifact', 'record_process_review', 'list_process_experiments', 'get_usage'])
+export const operation = z.enum(['record_note', 'save_image', 'search_history', 'get_history', 'generate_artifact', 'record_process_review', 'list_process_experiments', 'get_usage', 'search_events', 'get_event'])
 type Operation = z.infer<typeof operation>
 
 export const bindingInput = z.object({
@@ -155,11 +155,17 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
       })
     },
     capture: (events: IncomingEvidence[], dropped = 0, now = Date.now()) => writeCapture(database, identity, events, dropped, now),
-    read(tool: 'search_history' | 'get_history' | 'list_process_experiments' | 'get_usage', token: string | undefined, input: unknown) {
+    read(tool: 'search_history' | 'get_history' | 'list_process_experiments' | 'get_usage' | 'search_events' | 'get_event', token: string | undefined, input: unknown) {
       return database.transaction(() => {
         const binding = findBinding.get(token ?? '', identity.projectRoot, tool, Date.now())
         if (!binding) throw new ArchiveError('historian_context_unavailable')
         database.run('DELETE FROM bindings WHERE token = ?', [token ?? ''])
+        if (tool === 'search_events') return searchEvents(database, input, settings().excludedPaths)
+        if (tool === 'get_event') {
+          const event = getEvent(database, input, settings().excludedPaths)
+          if (!event) throw new ArchiveError('historian_reference_unavailable')
+          return event
+        }
         if (tool === 'get_usage') return usageReport(database, identity.archiveId, usageInput.parse(input))
         if (tool === 'search_history') return searchHistory(database, historyFilters.parse(input))
         if (tool === 'list_process_experiments') return listProcessExperiments(database, experimentHistoryInput.parse(input))

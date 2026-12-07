@@ -7,6 +7,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import manifest from '../plugin/.claude-plugin/plugin.json' with { type: 'json' }
 import { openArchive, operation } from './archive.ts'
+import { eventFilters, eventSelection } from './event-index.ts'
 import { artifactInput } from './artifact-snapshot.ts'
 import { registerCodexTimeline } from './codex-timeline.ts'
 import { historyFilters, historySelection, noteMetadata } from './history-lookup.ts'
@@ -165,6 +166,18 @@ export async function serveHistorian(dataDirectory: string, profile: 'owner' | '
       inputSchema: { ...historyFilters.shape, historianBinding: binding },
     }, ({ historianBinding, ...filters }) => invoke('search_history', historianBinding,
       (archive, token) => archive.read('search_history', token, filters)))
+    server.registerTool('search_events', {
+      description: 'Search the full record of what happened: prompts, replies, commands, edits, commits, pull requests, questions, subagents and failures. Filter by kind, actor, tool, outcome, repository, directory, branch, agent, session or time (epoch milliseconds). Pass the returned next value as after to read the following page.',
+      annotations: { readOnlyHint: true },
+      inputSchema: { ...eventFilters.shape, historianBinding: binding },
+    }, ({ historianBinding, ...filters }) => invoke('search_events', historianBinding,
+      (archive, token) => archive.read('search_events', token, filters)))
+    server.registerTool('get_event', {
+      description: 'Read one event in full: the whole command, change, message or question with its output and the events it produced. Use offset to continue a long body.',
+      annotations: { readOnlyHint: true },
+      inputSchema: { ...eventSelection.shape, historianBinding: binding },
+    }, ({ historianBinding, ...selection }) => invoke('get_event', historianBinding,
+      (archive, token) => archive.read('get_event', token, selection)))
     server.registerTool('get_history', {
       description: 'Read a project history record or episode with revisions, attachments and bounded supporting evidence. Pass the same time, session or worktree bounds as scope. Prefix a claim ID with episode: to read its episode.',
       annotations: { readOnlyHint: true },

@@ -6,6 +6,9 @@
 - Import earlier sessions with `manage backfill <transcript-directory>`.
 - `manage status` reports preserved sessions, files, and bytes.
 - Index every prompt, reply, command, edit, commit, pull request, question, answer, subagent, and failure from the preserved transcripts, with the directory and branch where each happened. `manage index rebuild` rebuilds the index from the preserved files.
+- Search the full record with the `search_events` MCP tool: full-text search with filters for kind, actor, tool, outcome, repository, directory, branch, agent, session, and time, and pagination to the end of the history. Open one event in full with `get_event`. Results are redacted. The archive is not.
+- Name the repository each event ran in, including work in other repositories and linked worktrees.
+- Index a forked or resumed session's inherited history once, under the session it came from.
 
 ## 0.1.10
 

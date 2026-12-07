@@ -39,9 +39,9 @@ const recognizedToken = /\b(?:sk-(?:ant-|proj-)?[a-z0-9_-]{12,}|gh[pousr]_[a-z0-
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8')
 
-/** Removes credential patterns before truncating the excerpt on a UTF-8 boundary. */
-export function excerpt(value: string, limit = maximumExcerptBytes) {
-  const redacted = value.slice(0, 32_768)
+/** Removes credential patterns from text of any length. */
+export function redact(value: string) {
+  return value
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[redacted private key]')
     .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+(?::[^\s/@]*)?@/gi, '$1[redacted]@')
     .replace(/\bBearer\s+[a-z0-9._~+/=-]{8,}/gi, 'Bearer [redacted]')
@@ -49,6 +49,11 @@ export function excerpt(value: string, limit = maximumExcerptBytes) {
     .replace(recognizedToken, '[redacted]')
     .replace(/[^\s"'<>]+/g, word => privatePath.test(word.replace(/[),;:]$/, '')) ? '[excluded path]' : word)
     .trim()
+}
+
+/** Removes credential patterns before truncating the excerpt on a UTF-8 boundary. */
+export function excerpt(value: string, limit = maximumExcerptBytes) {
+  const redacted = redact(value.slice(0, 32_768))
   const bytes = encoder.encode(redacted)
   if (bytes.length <= limit) return redacted
   let end = limit
@@ -114,5 +119,5 @@ export function shellEvidenceOutcome(evidence: ReturnType<typeof shellEvidence>,
 
 export function isHistorianRequest(value: string) {
   return /^\s*(?:\/historian(?:\b|:)|<command-message>historian:)/i.test(value) ||
-    /\b(?:mcp__plugin_historian_|historian (?:history|retrospective|process retrospective|decision map|record_note|save_image|search_history|get_history|generate_artifact)|(?:retrospective|decision map) (?:with|using) historian)\b/i.test(value)
+    /\b(?:mcp__plugin_historian_|historian (?:history|retrospective|process retrospective|decision map|record_note|save_image|search_history|search_events|get_event|get_history|generate_artifact)|(?:retrospective|decision map) (?:with|using) historian)\b/i.test(value)
 }

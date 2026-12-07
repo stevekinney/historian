@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { evidencePath, excerpt, maximumCaptureBatch, maximumCaptureLosses, maximumExcerptBytes } from '../plugin/hooks/capture-policy.ts'
+import { evidencePath, excerpt, redact, maximumCaptureBatch, maximumCaptureLosses, maximumExcerptBytes } from '../plugin/hooks/capture-policy.ts'
 
 const identifier = z.string().min(1).max(256)
 const count = z.number().int().nonnegative()
@@ -110,6 +110,16 @@ export const captureSettingsAction = z.discriminatedUnion('action', [
 ])
 
 export type CaptureSettingsAction = z.infer<typeof captureSettingsAction>
+
+/** Redacts a whole text of any length, for a reader that pages through it. */
+export function projectRedaction(value: string, excludedPaths: readonly string[]) {
+  if (excludedPaths.length) {
+    const replacement = '[excluded path]'
+    const pattern = [replacement, ...excludedPaths].map(path => RegExp.escape(path)).join('|')
+    value = value.replace(new RegExp(pattern, 'g'), replacement)
+  }
+  return redact(value)
+}
 
 /** Applies archive-local exclusions before storage or a model request. */
 export function projectExcerpt(value: string, excludedPaths: readonly string[], limit?: number) {
