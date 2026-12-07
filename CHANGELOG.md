@@ -1,5 +1,11 @@
 # Historian release notes
 
+## Unreleased
+
+- Preserve each recorded session's complete host transcript in the project archive, including subagent transcripts, stored tool results, and workflow files. The copy is verbatim and compressed. Pause stops it and purge removes it.
+- Import earlier sessions with `manage backfill <transcript-directory>`.
+- `manage status` reports preserved sessions, files, and bytes.
+
 ## 0.1.10
 
 - Install as `historian@stevekinney` in Claude Code and Codex. Moving an existing installation keeps its external archive and requires moving activation to the new plugin ID.

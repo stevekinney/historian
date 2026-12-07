@@ -4,7 +4,11 @@ Historian is a Lost Gradient plugin for local project history.
 
 ## What Historian saves
 
-Historian stores selected lifecycle events, bounded and redacted prompt and assistant excerpts, tool names and outcomes, project paths, and session and worktree identifiers. It also stores notes, process reviews, and images saved through Historian. Redaction reduces exposure to known credential patterns and excluded paths. Review the evidence before sharing it.
+Historian preserves the complete host transcript of every session it records: the conversation, each subagent's conversation, stored tool results, and workflow files. The preserved copy holds the host's exact bytes. It is compressed, kept inside the project's archive, and readable only by your user account. Prompts, commands, file contents, and tool output appear in it as the host wrote them, including any credential a tool printed.
+
+Historian also stores selected lifecycle events with bounded, redacted excerpts, tool names and outcomes, project paths, and session and worktree identifiers, along with notes, process reviews, and images saved through Historian. Redaction and excluded paths apply to those excerpts and to what leaves the archive. They do not alter the preserved transcript. Review an export before sharing it, and treat the archive directory itself as sensitive.
+
+Historian preserves sessions only in projects where it is installed and enabled. It does not read other projects' transcripts. `manage backfill` imports a transcript folder only when you name it.
 
 The archive is a SQLite database on the user's machine. Linked Git worktrees share an archive. Independent clones use separate archives. The default location is `~/.local/share/historian/projects/`. Set `HISTORIAN_DATA_DIRECTORY` to choose another location.
 
@@ -22,4 +26,4 @@ The Codex desktop timeline reads recent project entries and linked evidence thro
 
 Claude Code installation through the release installer uses project scope. Codex registers the plugin at user scope and prompts for hook trust. Review those settings before enabling capture. Historian supports project-level pause and resume, path exclusions, and a manual capture profile.
 
-Archive records have no automatic expiration. Use `manage purge <archive-id>` to remove the selected project's observations, image bytes, and saved reviews and leave capture paused for that archive. Host transcripts and exported files have their own retention and deletion controls. See the [installation and archive controls](./README.md) for the available settings.
+Archive records have no automatic expiration. Pausing an archive stops transcript preservation along with capture. Use `manage purge <archive-id>` to remove the selected project's observations, preserved transcripts, image bytes, and saved reviews and leave capture paused for that archive. Host transcripts and exported files have their own retention and deletion controls. See the [installation and archive controls](./README.md) for the available settings.
