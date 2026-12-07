@@ -1,5 +1,4 @@
 import type { Register } from 'claude-code'
-import { createSynthesisWorker } from './synthesis-worker'
 import { createCapture } from './capture'
 import { createPreservation } from './preservation'
 import { registerHistoryPane } from './history-pane'
@@ -17,6 +16,7 @@ const toolNames = [
   /^mcp__plugin_historian_historian__list_process_experiments$/,
   /^mcp__plugin_historian_historian__search_events$/,
   /^mcp__plugin_historian_historian__get_event$/,
+  /^mcp__plugin_historian_historian__record_decisions$/,
 ] as const
 const selectedTools = ['Bash', 'Write', 'Edit', 'NotebookEdit'] as const
 type RecordingRequest = { sourceId: string; text: string; projectRoot: string }
@@ -34,14 +34,12 @@ function loopKey(sessionId: string, agentId?: string) {
 
 export const register: Register = (on) => {
   const capture = createCapture()
-  const synthesize = createSynthesisWorker()
   const preserve = createPreservation()
   const activeTurns = new Map<string, ActiveTurn>()
   const pendingRequests = new Map<string, RecordingRequest>()
   const knownSessions = new Set<string>()
   const activation = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)
   let occurrence = 0
-  let synthesisTimer: { cancel(): void } | undefined
   let timer: { cancel(): void } | undefined
   let preserveTimer: { cancel(): void } | undefined
   let unpreserved = false
@@ -54,19 +52,6 @@ export const register: Register = (on) => {
       void capture.flush(input => $.process.run([$.plugin.root + '/dist/historian', 'capture'], {
         stdin: input, timeoutMs: 800,
       }))
-    })
-    synthesisTimer ??= $.clock.every(5000, () => {
-      void synthesize(
-        () => $.session.root(),
-        input => $.process.run([$.plugin.root + '/dist/historian', 'synthesize'], { stdin: input, timeoutMs: 4000 }),
-        job => $.model.classify(job.prompt, job.labels, { model: job.model }),
-        async job => {
-          const result = await $.model.complete({
-            model: job.model, system: job.system, prompt: job.prompt, maxTokens: 3200, timeoutMs: 30000,
-          })
-          return result.isAnswered ? { text: result.text, usage: result.usage } : undefined
-        },
-      )
     })
     preserveTimer ??= $.clock.every(60_000, () => {
       if (!unpreserved) return
@@ -166,7 +151,6 @@ export const register: Register = (on) => {
     const unload = event.reason !== 'clear' && event.reason !== 'resume'
     if (unload) {
       timer?.cancel()
-      synthesisTimer?.cancel()
       preserveTimer?.cancel()
     }
     // A single bounded write gives short-lived headless sessions a chance to

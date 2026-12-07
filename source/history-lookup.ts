@@ -21,6 +21,8 @@ export const historyFilters = historyScope.extend({
 export type HistoryFilters = z.infer<typeof historyFilters>
 
 export const recordReference = z.string().regex(/^[a-f0-9-]{36}(?::[a-z0-9-]{1,48})?$/)
+/** A record ID, or the ID of an event in the full record, which is given a record of its own when it is cited. */
+export const evidenceReference = z.string().min(1).max(256)
 const episodePrefix = 'episode:'
 const historyReference = z.union([recordReference, z.string().regex(/^episode:[a-f0-9-]{36}:[a-z0-9-]{1,48}$/)])
 export const historySelection = z.object({
@@ -32,7 +34,7 @@ export const historySelection = z.object({
 export const noteMetadata = z.strictObject({
   kind: z.enum(['note', 'proposal', 'decision', 'experiment', 'outcome', 'correction']).optional(),
   rationale: z.string().trim().min(1).max(2048).optional(),
-  evidenceIds: z.array(recordReference).max(12).optional(),
+  evidenceIds: z.array(evidenceReference).max(12).optional(),
   amends: recordReference.optional(),
   retryKey: z.string().min(1).max(128).optional(),
   anchor: recordReference.optional(),

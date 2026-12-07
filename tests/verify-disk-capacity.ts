@@ -78,12 +78,10 @@ try {
     assert.equal(refused.stdout.toString(), '')
     assert.equal(refused.stderr.toString().trim(), 'historian_capture_write_failed')
     assert.equal(archive.status().observations, 0)
-    assert.equal(archive.status().pending, 0)
     rmSync(filler)
     const recovered = write()
     assert.equal(recovered.exitCode, 0, recovered.stderr.toString())
     assert.equal(archive.status().observations, 1)
-    assert.equal(archive.status().pending, 1)
     console.log('ENOSPC on a disposable 32 MiB volume. The packaged writer preserved atomicity and recovered after freeing space.')
   } finally {
     archive.close()

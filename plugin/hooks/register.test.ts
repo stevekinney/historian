@@ -192,49 +192,30 @@ test('observes real hook events, preserves the tool result, and keeps control tu
   expect(rows[6]).toMatchObject({ actor: 'model', turnId: 'main-turn', outcome: 'aborted' })
 })
 
-test('scheduled synthesis calls the model through the leased companion stages', async ($, on) => {
+test('sends no model request and starts no synthesis on a schedule', async ($, on) => {
   const clock = mock.clock(on)
-  const actions: string[] = []
+  const commands: unknown[] = []
   const calls: string[] = []
   const project = '/actual-project'
-  const prompt = '[{"id":"fixture","text":"We chose SQLite."}]'
   on('session.id', () => ({ value: 'session-1' }))
   on('session.root', () => ({ value: project }))
   on('session.start', () => ({ cwd: project }))
   on('process.run', (_api, event) => {
-    let output = {}
-    if (event.argv.at(-1) === 'synthesize') {
-      const request = JSON.parse(event.init?.stdin ?? '')
-      expect(request.projectRoot).toBe(project)
-      actions.push(request.command.action)
-      if (request.command.action === 'acquire') {
-        output = { state: 'classify', token: 'first', model: 'haiku', labels: ['decision activity'], prompt }
-      } else if (request.command.action === 'classify') {
-        expect(request.command).toMatchObject({ token: 'first', label: 'decision activity' })
-        output = { state: 'complete', token: 'second', model: 'haiku', system: 'fixture system', prompt }
-      } else {
-        expect(request.command).toMatchObject({ token: 'second', text: '{"claims":[],"relationships":[]}' })
-      }
-    }
-    return { value: { exitCode: 0, stdout: JSON.stringify(output), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    commands.push(event.argv.at(-1))
+    return { value: { exitCode: 0, stdout: '{}', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  on('model.classify', (_api, event) => {
+  on('model.classify', () => {
     calls.push('classify')
-    expect(event.text).toBe(prompt)
     return { value: 'decision activity' }
   })
-  on('model.complete', (_api, event) => {
+  on('model.complete', () => {
     calls.push('complete')
-    expect(event.prompt).toBe(prompt)
-    return { value: {
-      isAnswered: true, text: '{"claims":[],"relationships":[]}',
-      usage: { input_tokens: 5, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
-    } }
+    return { value: { isAnswered: true, text: '', usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } }
   })
   await $.session.start({ cwd: project, surface: null, isInteractive: false })
-  await clock.advance(5000)
-  expect(actions).toEqual(['acquire', 'classify', 'finish'])
-  expect(calls).toEqual(['classify', 'complete'])
+  await clock.advance(60_000)
+  expect(calls).toEqual([])
+  expect(commands).not.toContain('synthesize')
 })
 
 test('asks the companion to preserve the transcript at start, after a turn, and at shutdown', async ($, on) => {

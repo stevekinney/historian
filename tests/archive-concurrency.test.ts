@@ -57,7 +57,7 @@ test('first-open WAL initialization survives a competing SQLite reader', async (
         transcript += chunk.value
       }
       expect(await child.exited, await errors).toBe(0)
-      expect(transcript).toBe('contended\nwal 2\n')
+      expect(transcript).toBe('contended\nwal 3\n')
     } finally {
       if (child.exitCode === null) child.kill()
       output.releaseLock()
@@ -122,21 +122,21 @@ test('concurrent checkout and worktree writers share one durable queue while an 
     const archive = openArchive(data, identity)
     const independent = openArchive(data, cloneIdentity)
     try {
-      expect(archive.status()).toMatchObject({ observations: 3, pending: 3 })
+      expect(archive.status()).toMatchObject({ observations: 3 })
       expect(independent.history().map(row => row.receipt.id)).toEqual([recorded[5].id])
       expect(archive.history().map(row => row.receipt.worktreeRoot).sort()).toEqual([checkout, worktree, worktree].sort())
       using database = new Database(archiveFilename(data, identity.archiveId))
       database.exec(`
-        CREATE TRIGGER fail_enqueue BEFORE INSERT ON synthesis_jobs
+        CREATE TRIGGER fail_enqueue AFTER INSERT ON observations
         BEGIN SELECT RAISE(ABORT, 'test-failure'); END;
       `)
       const token = archive.bind({ projectRoot: checkout, sessionId: 'session', toolUseId: 'tool-d', operation: 'record_note' })
       expect(() => archive.record('record_note', token, 'Retryable')).toThrow('test-failure')
-      expect(archive.status()).toMatchObject({ observations: 3, pending: 3 })
+      expect(archive.status()).toMatchObject({ observations: 3 })
       database.exec('DROP TRIGGER fail_enqueue')
       archive.record('record_note', token, 'Retryable')
-      expect(archive.status()).toMatchObject({ observations: 4, pending: 4 })
-      expect(independent.status()).toMatchObject({ observations: 1, pending: 1 })
+      expect(archive.status()).toMatchObject({ observations: 4 })
+      expect(independent.status()).toMatchObject({ observations: 1 })
     } finally {
       independent.close()
       archive.close()

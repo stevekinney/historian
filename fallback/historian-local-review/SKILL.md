@@ -7,7 +7,7 @@ Connect to the local Historian stdio server with arguments `serve owner` and the
 
 Use `search_history` with the requested topic, dates in epoch milliseconds, session, or worktree. Use `get_history` with the record ID, an evidence depth of four, and the review scope to inspect relevant hits, passing any search date, session, and worktree filters in `scope`. Read additional pages when needed. Use corrected wording, cite record IDs, and distinguish reported events, hypotheses, counterexamples, and gaps. A host turn ending or an unknown tool outcome cannot establish that a task succeeded.
 
-Use `search_events` with the same dates and session to find failures (`outcome: error`), denied actions, interruptions, and questions in the full record, and open one with `get_event`. Name an event's ID in a finding's text when it supports the finding. `evidenceIds` still take record IDs from `search_history`.
+Use `search_events` with the same dates and session to find failures (`outcome: error`), denied actions, interruptions, and questions in the full record, and open one with `get_event`. A finding's `evidenceIds` take event IDs from `search_events` as well as record IDs from `search_history`.
 
 Call `list_process_experiments` with the same topic, date, session, and worktree filters. Follow `nextOffset` where needed. For each relevant experiment, cite the dated outcome IDs and compare them with its original success measure. Report `met`, `missed`, `inconclusive`, or `unmeasured`. Recommend `keep`, `change`, or `drop` when supported and `defer` when inconclusive or unmeasured. Identify when partial coverage limits the conclusion. Propose up to three changes with measurable success criteria.
 

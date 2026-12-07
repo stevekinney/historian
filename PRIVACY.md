@@ -14,7 +14,7 @@ The archive is a SQLite database on the user's machine. Linked Git worktrees sha
 
 ## Model calls and sharing
 
-Historian keeps the archive on the machine where it runs. Automatic synthesis starts off for new archives. A positive `automaticRequestsPerDay` allowance lets the Claude Code Mod send selected excerpts through Claude's classification and completion APIs to synthesize decisions. Existing archives keep their prior allowance. An explicit request to review history can bring archive evidence into the host conversation, where the host's model and data settings apply.
+Historian keeps the archive on the machine where it runs. Historian sends no model request of its own, and the background synthesis of earlier releases is removed along with its daily allowance. An explicit request to review history, such as a retrospective, decision map, timeline, or guide, brings redacted archive evidence into the host conversation, where the host's model and data settings apply. Decisions the session finds there are recorded in the archive only after Historian checks each quote against its source.
 
 Historian stores observed token counts, model and effort labels, and verified session relationships when the host provides them. Usage reports read the project archive and can run after the host exits. Codex capture reads a bounded local session-file tail and retains normalized usage metadata.
 

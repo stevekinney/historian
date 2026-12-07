@@ -46,7 +46,7 @@ function render(data: ArtifactData) {
     const context = evidence.get(row.id)?.provenance
     return row.text || [context?.tool ?? context?.event ?? row.status ?? row.kind, context?.outcome].filter(Boolean).join(' · ')
   }
-  const coverage = `Archive coverage: ${data.gaps} capture gaps, ${data.pending} pending synthesis jobs.`
+  const coverage = `Archive coverage: ${data.gaps} capture gaps.`
   const story = [`# ${title}`, coverage]
   const entriesById = new Map(data.entries.map(entry => [entry.id, entry]))
   const chapters = [

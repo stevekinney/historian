@@ -11,6 +11,11 @@
 - Export a step-by-step record of how a project was built with `/historian:build-guide`: one step for each request, citing its commands, changes, questions, and commits.
 - Export an obstacle review with `/historian:obstacle-review`: failures grouped by cause, commands that failed repeatedly, files reworked, interruptions, and denied actions, with counts and citations.
 - These exports cover the whole selected range. Markdown exports no longer contain HTML entities.
+- Record decisions when you ask for a retrospective or decision map, from the session you ask in, with the new `record_decisions` tool. Historian checks every quote against its source and sends no model request of its own.
+- Remove background synthesis: its queue, classifier, daily allowance, `automaticRequestsPerDay` setting, `manage authorize-synthesis`, and pending count. Decisions already recorded are kept.
+- Cite an event from the full record as evidence for a decision, a note, or a saved process review.
+- A retrospective or decision map covers the whole selected range. Pass `limit` for the latest records only.
+- This release moves each archive to schema 3 the first time it opens one. An earlier Historian cannot open a moved archive, so update every installation that shares an archive together.
 - Name the repository each event ran in, including work in other repositories and linked worktrees.
 - Index a forked or resumed session's inherited history once, under the session it came from.
 

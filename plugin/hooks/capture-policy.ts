@@ -119,5 +119,5 @@ export function shellEvidenceOutcome(evidence: ReturnType<typeof shellEvidence>,
 
 export function isHistorianRequest(value: string) {
   return /^\s*(?:\/historian(?:\b|:)|<command-message>historian:)/i.test(value) ||
-    /\b(?:mcp__plugin_historian_|historian (?:history|retrospective|process retrospective|decision map|record_note|save_image|search_history|search_events|get_event|get_history|generate_artifact)|(?:retrospective|decision map) (?:with|using) historian)\b/i.test(value)
+    /\b(?:mcp__plugin_historian_|historian (?:history|retrospective|process retrospective|decision map|record_note|record_decisions|save_image|search_history|search_events|get_event|get_history|generate_artifact)|(?:retrospective|decision map) (?:with|using) historian)\b/i.test(value)
 }

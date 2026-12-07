@@ -2,7 +2,7 @@ import { artifactInput, artifactSnapshot, portableText } from './artifact-snapsh
 import { readArtifact, replayArtifact, writeArtifact, writeRecordArtifact } from './artifact-renderer.ts'
 import { buildRecord, recordKinds, type RecordNote } from './record-artifact.ts'
 import { assertRecord, getHistory, historyFilters, historySelection, noteMetadata, readHistory, searchHistory, type HistoryFilters, type NoteMetadata } from './history-lookup.ts'
-import { advanceSynthesis, authorizeSynthesis, initializeSynthesis, synthesisCommand, synthesisSummary } from './synthesis.ts'
+import { acceptDecisions, citeEvidence } from './synthesis.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { existsSync, realpathSync } from 'node:fs'
@@ -16,7 +16,7 @@ import { backfillSessions, initializePreservation, preservationStatus, purgePres
 import { eventIndexStatus, getEvent, indexSessions, initializeEventIndex, searchEvents } from './event-index.ts'
 import { cleanReview, experimentHistoryInput, initializeProcessReviews, listProcessExperiments, processLedger, type ProcessAction, type ProcessReviewInput } from './process-review.ts'
 
-export const operation = z.enum(['record_note', 'save_image', 'search_history', 'get_history', 'generate_artifact', 'record_process_review', 'list_process_experiments', 'get_usage', 'search_events', 'get_event'])
+export const operation = z.enum(['record_note', 'save_image', 'search_history', 'get_history', 'generate_artifact', 'record_process_review', 'list_process_experiments', 'get_usage', 'search_events', 'get_event', 'record_decisions'])
 type Operation = z.infer<typeof operation>
 
 export const bindingInput = z.object({
@@ -64,7 +64,6 @@ const tokenLifetime = 5 * 60_000
 export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
   const database = openArchiveDatabase(dataDirectory, identity.archiveId)
   try {
-    initializeSynthesis(database)
     initializeProcessReviews(database)
     initializePreservation(database)
     initializeEventIndex(database)
@@ -83,6 +82,12 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
 
   const settings = () => readCaptureSettings(database)
 
+  const isEvent = database.query<{ id: string }, [string]>('SELECT id FROM events WHERE id = ?')
+  /** Gives a cited event a record of its own, and leaves a record ID as it is. */
+  function citable(id: string) {
+    return isEvent.get(id) ? citeEvidence(database, identity, id, [], settings(), Date.now()).id : id
+  }
+
   const findObservation = database.query<{ request_hash: string; result: string }, [string, string]>(
     'SELECT request_hash, result FROM observations WHERE session_id = ? AND tool_use_id = ?',
   )
@@ -92,7 +97,7 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
     bind(context: BindingInput, now = Date.now()) {
       const token = randomUUID()
       database.transaction(() => {
-        if (context.operation === 'record_note' || context.operation === 'save_image' || context.operation === 'record_process_review') requireActive()
+        if (context.operation === 'record_note' || context.operation === 'save_image' || context.operation === 'record_process_review' || context.operation === 'record_decisions') requireActive()
         database.run('DELETE FROM bindings WHERE expires_at <= ?', [now])
         const verified = attribution.parse({
           ...context, ...identity, agentId: context.agentId ?? null, turnId: context.turnId ?? null,
@@ -111,6 +116,7 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
       if (!preview) throw new ArchiveError('historian_context_unavailable')
       const source = attribution.parse(JSON.parse(preview.context))
       const metadata = noteMetadata.parse(options.metadata ?? {})
+      if (metadata.evidenceIds) metadata.evidenceIds = database.transaction(() => metadata.evidenceIds?.map(citable))
       const { retryKey, ...details } = metadata
       const findRetry = database.query<{ request_hash: string; result: string }, [string, string]>(
         'SELECT keys.request_hash, observations.result FROM operation_receipts AS keys JOIN observations ON observations.id = keys.observation_id WHERE keys.operation = ? AND keys.retry_key = ?',
@@ -151,7 +157,6 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
           image ? null : projectExcerpt(content, excludedPaths), image?.metadata.sha256 ?? null,
         ])
         if (retryKey) database.run('INSERT INTO operation_receipts VALUES (?, ?, ?, ?)', [tool, retryKey, requestHash, receipt.id])
-        if (!options.captureMode) database.run('INSERT INTO synthesis_jobs (observation_id) VALUES (?)', [receipt.id])
         return receipt
       })
     },
@@ -195,7 +200,8 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         if (previous && previous.request_hash !== hash) throw new ArchiveError('historian_source_conflict')
         database.run('DELETE FROM bindings WHERE token = ?', [token ?? ''])
         if (previous) return { id: previous.id }
-        const review = cleanReview(database, input, settings().excludedPaths)
+        const cited = { ...input, findings: input.findings.map(finding => ({ ...finding, evidenceIds: finding.evidenceIds.map(citable) })) }
+        const review = cleanReview(database, cited, settings().excludedPaths)
         const id = randomUUID()
         database.run('INSERT INTO process_reviews VALUES (?, ?, ?, ?, ?, ?)', [id, sessionId, toolUseId, Date.now(), JSON.stringify(review), hash])
         return { id }
@@ -211,8 +217,8 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
       if (policyAction?.action === 'configure') this.configure(policyAction.policy)
       if (policyAction?.action === 'pause') this.setPaused(policyAction.paused)
       return database.transaction(() => {
-        const { archiveId, paused, lost, pending, lastWrite, observations, capture } = this.status()
-        const coverage = { paused, lost: lost ?? 0, pending: pending ?? 0, lastWrite: lastWrite ?? null, observations: observations ?? 0 }
+        const { archiveId, paused, lost, lastWrite, observations, capture } = this.status()
+        const coverage = { paused, lost: lost ?? 0, lastWrite: lastWrite ?? null, observations: observations ?? 0 }
         if (policyAction) return { archiveId, coverage, policy: capture }
         if (process) return { archiveId, coverage, ...processLedger(database, process, settings().excludedPaths) }
         if (recordId) {
@@ -290,13 +296,14 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         receipt: z.union([receiptSchema, capturedReceiptSchema]).parse(JSON.parse(row.result)), note: row.note,
       }))
     },
-    synthesize(input: unknown, now = Date.now()) {
-      return advanceSynthesis(database, synthesisCommand.parse(input), settings, now)
-    },
-    authorizeSynthesis(input: unknown, now = Date.now()) {
-      const requests = z.number().int().min(0).max(1000).safeParse(input)
-      if (!requests.success) throw new ArchiveError('historian_invalid_request_count')
-      database.transaction(() => authorizeSynthesis(database, requests.data, now))
+    /** Records the decisions a reader's session found, each quoting its evidence. */
+    decide(token: string | undefined, input: unknown, now = Date.now()) {
+      return database.transaction(() => {
+        requireActive()
+        if (!findBinding.get(token ?? '', identity.projectRoot, 'record_decisions', now)) throw new ArchiveError('historian_context_unavailable')
+        database.run('DELETE FROM bindings WHERE token = ?', [token ?? ''])
+        return acceptDecisions(database, identity, input, settings(), now)
+      })
     },
     decisions() {
       return database.query<{ result: string; observation_id: string; model: string; recipe: string; usage: string | null; source: string | null }, []>(
@@ -327,7 +334,6 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         capture: settings(),
         preserved: preservationStatus(database),
         indexed: eventIndexStatus(database),
-        synthesis: synthesisSummary(database, settings().automaticRequestsPerDay),
         ...database.query<{ lost: number; lastFailureAt: number | null }, []>(
           'SELECT lost, last_failure_at AS lastFailureAt FROM capture_health WHERE id = 1',
         ).get(),
@@ -335,9 +341,9 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
           `SELECT session_id AS session, kind, source_id AS sourceId, agent_id AS agentId, reason, recorded_at AS at
           FROM capture_losses ORDER BY recorded_at DESC, rowid DESC LIMIT 30`,
         ).all(),
-        ...database.query<{ lastWrite: number | null; observations: number; pending: number }, []>(
+        ...database.query<{ lastWrite: number | null; observations: number; decisions: number }, []>(
           `SELECT max(recorded_at) AS lastWrite, count(*) AS observations,
-            (SELECT count(*) FROM synthesis_jobs WHERE status = 'pending') AS pending FROM observations`,
+            (SELECT count(*) FROM synthesis_result, json_each(result, '$.claims')) AS decisions FROM observations`,
         ).get(),
       }
     },
@@ -354,8 +360,6 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         database.run('UPDATE archive_state SET paused = ? WHERE id = 1', [value ? 1 : 0])
         if (value) {
           database.run('DELETE FROM bindings')
-          database.run("UPDATE synthesis_attempt SET state = 'uncertain', finished_at = ? WHERE state = 'reserved'", [Date.now()])
-          database.run('DELETE FROM synthesis_lease')
         }
       })
     },
@@ -377,7 +381,7 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         database.run('DELETE FROM process_reviews')
         database.run('DELETE FROM observations')
         database.run('DELETE FROM images')
-        database.run('UPDATE synthesis_owner_budget SET remaining = 0')
+        database.run('DELETE FROM synthesis_result')
         database.run('UPDATE capture_health SET lost = 0, last_failure_at = NULL WHERE id = 1')
         database.run('DELETE FROM capture_losses')
       })

@@ -10,7 +10,7 @@ test('settings show the shared policy and send only the edited field to the open
   const clock = mock.clock(on)
   const writes: object[] = []
   let paused = false
-  let policy = { excludedPaths: [] as string[], excerptBytes: 2048, automaticRequestsPerDay: 0 }
+  let policy = { excludedPaths: [] as string[], excerptBytes: 2048 }
   on('session.root', () => ({ value: '/project' }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('process.run', (_api, event) => {
@@ -21,8 +21,8 @@ test('settings show the shared policy and send only the edited field to the open
       if (input.settings.action === 'pause') paused = input.settings.paused
       else policy = { ...policy, ...input.settings.policy }
     }
-    const coverage = { paused, lost: 0, pending: 0, lastWrite: null, observations: 0 }
-    const result = input.settings ? { policy, automaticSynthesisAvailable: true } : { entries: [], nextOffset: null }
+    const coverage = { paused, lost: 0, lastWrite: null, observations: 0 }
+    const result = input.settings ? { policy } : { entries: [], nextOffset: null }
     return { value: { exitCode: 0, stdout: JSON.stringify({ ...result, coverage, archiveId: 'settings-archive' }),
       stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -31,7 +31,7 @@ test('settings show the shared policy and send only the edited field to the open
   const ui = await $.ui.mount(historyPane)
   await clock.advance(1)
   await ui.press({ key: 'Settings' })
-  expect(await ui.find({ type: 'Text', text: 'Automatic synthesis · Off' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Historian sends no model request/ })).toBeDefined()
   await ui.press({ key: 'toggle-capture' })
   expect(await ui.find({ type: 'Text', text: /^Paused ·/ })).toBeDefined()
   await ui.press({ key: 'edit-exclusions' })
@@ -42,15 +42,11 @@ test('settings show the shared policy and send only the edited field to the open
   await ui.press({ key: 'edit-excerpt' })
   await ui.input({ key: 'edit-setting', text: '0' })
   expect(await ui.find({ type: 'Text', text: 'Captured text · Metadata only' })).toBeDefined()
-  await ui.press({ key: 'edit-synthesis' })
-  await ui.input({ key: 'edit-setting', text: '3' })
-  expect(await ui.find({ type: 'Text', text: 'Automatic synthesis · 3 requests per day' })).toBeDefined()
   await ui.press({ key: 'toggle-capture' })
   expect(writes).toEqual([
     { action: 'pause', paused: true },
     { action: 'configure', policy: { excludedPaths: ['private', 'notes/drafts'] } },
     { action: 'configure', policy: { excerptBytes: 0 } },
-    { action: 'configure', policy: { automaticRequestsPerDay: 3 } },
     { action: 'pause', paused: false },
   ])
   await ui.unmount()
@@ -69,7 +65,7 @@ test('the history pane shares filters and returns from evidence to the same page
     expect(event.argv.at(-1)).toBe('pane')
     const input = JSON.parse(event.init?.stdin ?? '')
     filters.push(input.filters)
-    const coverage = { paused: false, lost: 2, pending: 1, lastWrite: 0, observations: 8 }
+    const coverage = { paused: false, lost: 2, lastWrite: 0, observations: 8 }
     const provenance = { actor: 'user', source: 'capture', time: 0, session: 'session', worktree: '/project', captureMode: 'codex', exitCode: 0 }
     const fields = { id: input.recordId, text: 'Original source', effectiveText: 'Original source', references: [], provenance }
     const result = input.recordId ? { record: fields } : {
@@ -84,7 +80,7 @@ test('the history pane shares filters and returns from evidence to the same page
     presentation: { isFullscreen: false, columns: 100 } })
   const ui = await $.ui.mount(historyPane)
   await clock.advance(1)
-  expect(await ui.find({ type: 'Text', text: /2 gaps · 1 pending/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /8 records · 2 gaps$/ })).toBeDefined()
   await ui.press({ key: 'filters' })
   await ui.press({ key: 'topic' })
   await ui.input({ key: 'topic', text: 'Storage' })
@@ -117,7 +113,7 @@ test('process review opens cited evidence, saves an experiment, and shows its re
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('process.run', (_api, event) => {
     const input = JSON.parse(event.init?.stdin ?? '')
-    const coverage = { paused: false, lost: 0, pending: 0, lastWrite: 0, observations: 1 }
+    const coverage = { paused: false, lost: 0, lastWrite: 0, observations: 1 }
     const action = input.process
     let result: object = { entries: [], nextOffset: null }
     if (input.recordId) {

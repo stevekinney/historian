@@ -1,6 +1,6 @@
 import type { Database } from './archive-storage.ts'
 import { z } from 'zod'
-import { historyFilters, historyReferenceInScope, recordReference } from './history-lookup.ts'
+import { evidenceReference, historyFilters, historyReferenceInScope } from './history-lookup.ts'
 import { projectExcerpt } from './capture-record.ts'
 import { ArchiveError } from './project-identity.ts'
 
@@ -9,7 +9,7 @@ const finding = z.object({
   stage: z.enum(['intake', 'plan-review', 'design', 'code-review']),
   text: shortText,
   kind: z.enum(['observation', 'hypothesis', 'counterexample']),
-  evidenceIds: z.array(recordReference).min(1).max(6),
+  evidenceIds: z.array(evidenceReference).min(1).max(6),
 })
 const experiment = z.object({ finding: z.number().int().min(0).max(9), change: shortText, successMeasure: shortText })
 const localId = z.string().regex(/^[a-z0-9-]{8,64}$/)

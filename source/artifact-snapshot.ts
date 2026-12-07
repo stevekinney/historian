@@ -8,6 +8,8 @@ import { effectiveRevision, getHistory, historyFilters, historyReferenceInScope,
 
 export const artifactInput = historyFilters.omit({ offset: true }).extend({
   kind: z.enum(['retrospective', 'decision-map', ...recordKinds]).default('retrospective'),
+  // Without a limit an export reads the whole selected range. A limit asks for the latest records only.
+  limit: historyFilters.shape.limit.unwrap().optional(),
   repository: z.string().min(1).max(4096).optional(),
   branch: z.string().min(1).max(256).optional(),
   includeImages: z.boolean().default(false),
@@ -33,7 +35,7 @@ type Provenance = ReturnType<typeof recordProvenance>
 export type ArtifactEvidence = { id: string; text: string; provenance: Provenance; attributedTo: string | null }
 export type ArtifactData = {
   kind: 'retrospective' | 'decision-map'; entries: ArtifactEntry[]; edges: ArtifactEdge[]; episodes: ArtifactEpisode[]
-  evidence: ArtifactEvidence[]; omissions: string[]; gaps: number; pending: number
+  evidence: ArtifactEvidence[]; omissions: string[]; gaps: number
   media: Omit<Media, 'bytes'>[]
 }
 
@@ -82,14 +84,25 @@ function groupEpisodes(entries: ArtifactEntry[], edges: ArtifactEdge[], claims: 
   return episodes
 }
 
+/** The most records one retrospective or decision map holds. A larger selection says that it was cut. */
+export const maximumEntries = 5000
+
 /** Selects the story and its bounded closure using the caller's SQLite snapshot. */
 export function artifactSnapshot(database: Database, input: ArtifactInput, page = { offset: 0, decisionsOnly: false }) {
-  const scale = searchHistory(database, { ...input, offset: page.offset }, page.decisionsOnly)
+  const pageSize = historyFilters.shape.limit.unwrap().maxValue ?? 100
+  const first = searchHistory(database, { ...input, limit: input.limit ?? pageSize, offset: page.offset }, page.decisionsOnly)
+  const scale = { matches: [...first.matches], nextOffset: first.nextOffset }
+  // An export without a limit follows every page, up to a stated bound that keeps one file readable.
+  while (input.limit === undefined && scale.nextOffset !== null && scale.matches.length < maximumEntries) {
+    const next = searchHistory(database, { ...input, limit: pageSize, offset: scale.nextOffset }, page.decisionsOnly)
+    scale.matches.push(...next.matches)
+    scale.nextOffset = next.nextOffset
+  }
   const selected = [...scale.matches].reverse()
   const selectedIds = new Set(selected.map(row => row.id))
   const evidence = new Map<string, ArtifactEvidence>()
   const omissions = new Set<string>()
-  if (scale.nextOffset !== null) omissions.add('Selection limit reached')
+  if (scale.nextOffset !== null) omissions.add(`Selection limit reached: the latest ${scale.matches.length} records are shown`)
   const media = new Map<string, Media>()
   const edges = new Map<string, ArtifactEdge>()
   const claims = new Map<string, { topic: string; evidence: Citation[] }>()
@@ -194,13 +207,12 @@ export function artifactSnapshot(database: Database, input: ArtifactInput, page 
     })
   }
   const gaps = database.query<{ lost: number }, []>('SELECT lost FROM capture_health WHERE id = 1').get()?.lost ?? 0
-  const pending = database.query<{ count: number }, []>("SELECT count(*) AS count FROM synthesis_jobs WHERE status = 'pending'").get()?.count ?? 0
   const files = [...media.values()]
   const relationships = [...edges.values()]
   const data: ArtifactData = {
     kind: input.kind === 'decision-map' ? 'decision-map' : 'retrospective', entries, edges: relationships, episodes: groupEpisodes(entries, relationships, claims, evidence),
     evidence: [...evidence.values()],
-    omissions: [...omissions], gaps, pending, media: files.map(({ bytes: _bytes, ...metadata }) => metadata),
+    omissions: [...omissions], gaps, media: files.map(({ bytes: _bytes, ...metadata }) => metadata),
   }
   return { data, files, nextOffset: scale.nextOffset }
 }

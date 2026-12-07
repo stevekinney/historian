@@ -239,7 +239,7 @@ test('rejects expired, consumed and wrong-operation tokens and detects conflicti
   expect(() => archive.record('record_note', token, 'Note')).toThrow('historian_context_unavailable')
   expect(archive.record('record_note', archive.bind(input), 'Note')).toEqual(receipt)
   expect(() => archive.record('record_note', archive.bind(input), 'Different note')).toThrow('historian_source_conflict')
-  expect(archive.status()).toMatchObject({ observations: 1, pending: 1 })
+  expect(archive.status()).toMatchObject({ observations: 1 })
 })
 
 test('image bytes deduplicate per archive and pause and confirmed purge isolate other histories', () => {
@@ -274,7 +274,7 @@ test('image bytes deduplicate per archive and pause and confirmed purge isolate 
     expect(() => archive.record('record_note', stale, 'Stale')).toThrow('historian_context_unavailable')
     expect(() => archive.purge(foreign.status().archiveId)).toThrow('historian_purge_confirmation_required')
     archive.purge(first.archiveId)
-    expect(archive.status()).toMatchObject({ paused: true, observations: 0, pending: 0 })
+    expect(archive.status()).toMatchObject({ paused: true, observations: 0 })
     expect(database.query('SELECT count(*) AS count FROM images').get()).toEqual({ count: 0 })
     expect(foreign.history()).toHaveLength(1)
   } finally {
@@ -296,5 +296,5 @@ test('local archive management requires the matching ID and persists purge', () 
   using archive = open(fixture)
   expect(archive.status()).toMatchObject({ paused: false, observations: 1 })
   expect(manage('purge', receipt.archiveId).exitCode).toBe(0)
-  expect(archive.status()).toMatchObject({ paused: true, observations: 0, pending: 0 })
+  expect(archive.status()).toMatchObject({ paused: true, observations: 0 })
 })

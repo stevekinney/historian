@@ -7,6 +7,8 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import manifest from '../plugin/.claude-plugin/plugin.json' with { type: 'json' }
 import { openArchive, operation } from './archive.ts'
+import { decisionGuidance } from './decision-evidence.ts'
+import { decisionsInput } from './synthesis.ts'
 import { eventFilters, eventSelection } from './event-index.ts'
 import { artifactInput } from './artifact-snapshot.ts'
 import { registerCodexTimeline } from './codex-timeline.ts'
@@ -130,6 +132,12 @@ export async function serveHistorian(dataDirectory: string, profile: 'owner' | '
     }, ({ historianBinding, ...review }) => invoke('record_process_review', historianBinding,
       (archive, token) => archive.recordProcessReview(token, processReviewInput.parse(review))))
   }
+  server.registerTool('record_decisions', {
+    description: 'Record the decisions and experiments you found in the project record, when the user asks for a retrospective or decision map. Each claim has key, topic, statement, status (proposed, tried, adopted, rejected, abandoned, revisited, outcome, uncertain), attribution (user, agent, model, tool, host, unknown), confidence (explicit, inferred), evidence and rationale (or null). Each citation has evidenceId, an event ID from search_events or a record ID from search_history, and quote, at least eight characters copied exactly from that event as get_event returned it. A relationship connects two claim keys with type supports, contradicts, supersedes, abandons or illustrates, and its own evidence. A claim already recorded with the same statement and status is skipped and counted in duplicates. An invalid citation rejects the whole call and records nothing. ' + decisionGuidance,
+    annotations: writeAnnotations,
+    inputSchema: { ...decisionsInput.shape, historianBinding: binding },
+  }, ({ historianBinding, ...decisions }) => invoke('record_decisions', historianBinding,
+    (archive, token) => archive.decide(token, decisions)))
   server.registerTool('record_note', {
     description: 'Record a short project history note and return its host attribution.',
     annotations: writeAnnotations,

@@ -8,7 +8,6 @@ import { openArchive } from '../source/archive'
 import { archiveFilename } from '../source/archive-storage'
 import { captureBatch } from '../source/capture-record'
 import { resolveProject } from '../source/project-identity'
-import { createSynthesisWorker } from '../plugin/hooks/synthesis-worker'
 import { createCapture } from '../plugin/hooks/capture'
 import { z } from 'zod'
 
@@ -71,7 +70,7 @@ test('keeps cited review evidence across an invalid event and an unacknowledged 
     const history = archive.history()
     expect(history.map(({ receipt }) => 'sourceId' in receipt && receipt.sourceId)).toEqual(['opening', 'verified', 'outcome'])
     const status = archive.status()
-    expect(status).toMatchObject({ observations: 3, pending: 1, lost: 1, captureLosses: [{
+    expect(status).toMatchObject({ observations: 3, lost: 1, captureLosses: [{
       session: session.sessionId, kind: 'tool.call', sourceId: 'bad-duration', reason: 'invalid_event',
     }] })
     expect(JSON.stringify({ history, status })).not.toContain('fixture-invalid-private-body')
@@ -154,8 +153,8 @@ test('writer deduplicates replay, stores per-agent sequence, rejects unallowlist
     const identity = resolveProject(projectRoot)
     {
       using captured = new Database(archiveFilename(data, identity.archiveId), { readonly: true })
-      expect(captured.query('PRAGMA user_version').get()).toEqual({ user_version: 2 })
-      expect(captured.query("SELECT name FROM sqlite_schema WHERE name = 'synthesis_result'").get()).toBeNull()
+      expect(captured.query('PRAGMA user_version').get()).toEqual({ user_version: 3 })
+      expect(captured.query("SELECT name FROM sqlite_schema WHERE name = 'synthesis_jobs'").get()).toBeNull()
       expect(captured.query('SELECT count(*) AS count FROM observations').get()).toEqual({ count: payload.events.length })
     }
     const archive = openArchive(data, identity)
@@ -172,14 +171,13 @@ test('writer deduplicates replay, stores per-agent sequence, rejects unallowlist
     expect(serialized).not.toContain('fixture-not-retained')
     expect(serialized).not.toContain('must-be-absent')
     expect(serialized).toContain('[redacted]')
-    expect(database.query('SELECT count(*) AS count FROM synthesis_jobs').get()).toEqual({ count: 1 })
     const readBinding = archive.bind({ projectRoot, sessionId: 'reader', toolUseId: 'search', operation: 'search_history' })
     expect(archive.read('search_history', readBinding, { query: 'test' })).toMatchObject({
       matches: [{ excerpt: 'test · success' }, { excerpt: 'test · error' }],
     })
-    archive.configure({ excerptBytes: 8, excludedPaths: ['private'], automaticRequestsPerDay: 0 })
+    archive.configure({ excerptBytes: 8, excludedPaths: ['private'] })
     archive.configure({ excerptBytes: 10 })
-    expect(archive.status().capture).toMatchObject({ excerptBytes: 10, excludedPaths: ['private'], automaticRequestsPerDay: 0 })
+    expect(archive.status().capture).toMatchObject({ excerptBytes: 10, excludedPaths: ['private'] })
     const extra = captureBatch.parse({ events: [
       { ...session, kind: 'tool.call', sourceId: 'excluded', tool: 'Edit', path: 'private/config.json', sequence: 16 },
       { ...session, kind: 'turn.start', sourceId: 'bounded', text: 'bounded excerpt', sequence: 17 },
@@ -188,28 +186,22 @@ test('writer deduplicates replay, stores per-agent sequence, rejects unallowlist
     expect(archive.history().at(-1)?.receipt).toMatchObject({ sourceId: 'bounded', text: 'bounded ex' })
     archive.setPaused(true)
     expect(archive.capture(events)).toBe(0)
-    expect(archive.status()).toMatchObject({ lost: 2, pending: 1, paused: true, observations: payload.events.length + 1 })
+    expect(archive.status()).toMatchObject({ lost: 2, paused: true, observations: payload.events.length + 1 })
     const invalid = run({ events: [{ ...session, kind: 'invalid-secret-in-schema' }] })
     expect(invalid.exitCode).toBe(1)
     expect(invalid.stderr.toString().trim()).toBe('historian_capture_write_failed')
     archive.setPaused(false)
-    archive.configure({ automaticRequestsPerDay: 2 })
-    const modelStage = z.object({ token: z.uuid(), prompt: z.string() })
-    const lease = modelStage.parse(archive.synthesize({ action: 'acquire' }))
-    const inputs = z.array(z.object({ id: z.uuid(), actor: z.string(), text: z.string() })).parse(JSON.parse(lease.prompt))
-    const toolOutcomes = inputs.filter(item => item.actor === 'tool' && item.text.startsWith('test'))
-    expect(toolOutcomes.map(item => item.text)).toEqual(['test · success', 'test · error'])
-    expect(lease.prompt).not.toContain('must-be-absent')
-    const completion = modelStage.parse(archive.synthesize({ action: 'classify', token: lease.token, label: 'experiment or outcome' }))
-    expect(archive.synthesize({ action: 'finish', token: completion.token, text: JSON.stringify({
-      claims: [{ key: 'verification', topic: 'Verification', statement: 'An observed test error preceded an observed success.',
+    const toolOutcomes = receipts.filter(receipt => receipt.kind === 'tool.call' && receipt.tool === 'test')
+      .map(receipt => ({ id: z.uuid().parse(receipt.id), text: 'test · ' + receipt.outcome }))
+    expect(toolOutcomes.map(item => item.text)).toEqual(['test · error', 'test · success'])
+    const decided = z.object({ claims: z.tuple([z.string()]) }).parse(archive.decide(
+      archive.bind({ projectRoot, sessionId: 'reader', toolUseId: 'decide', operation: 'record_decisions' }),
+      { claims: [{ key: 'verification', topic: 'Verification', statement: 'An observed test error preceded an observed success.',
         status: 'outcome', attribution: 'tool', confidence: 'explicit',
-        evidence: toolOutcomes.map(item => ({ evidenceId: item.id, quote: item.text })), rationale: null }],
-      relationships: [],
-    }) })).toEqual({ state: 'done', claims: 1 })
+        evidence: toolOutcomes.map(item => ({ evidenceId: item.id, quote: item.text })), rationale: null }], relationships: [] },
+    ))
     const lookup = archive.bind({ projectRoot, sessionId: 'reader', toolUseId: 'lookup', operation: 'get_history' })
-    const claimAnchor = receipts.find(receipt => receipt.sourceId === 'turn-b' && receipt.kind === 'turn.complete')
-    expect(archive.read('get_history', lookup, { id: claimAnchor.id + ':verification' })).toMatchObject({
+    expect(archive.read('get_history', lookup, { id: decided.claims[0] })).toMatchObject({
       evidence: toolOutcomes.map(item => ({ id: item.id, text: item.text })),
       relationships: [],
     })
@@ -218,13 +210,13 @@ test('writer deduplicates replay, stores per-agent sequence, rejects unallowlist
   }
 })
 
-test('a capture fixture keeps excluded input out of storage, diagnostics, model requests and exports', async () => {
+test('a capture fixture keeps excluded input out of storage, diagnostics, recorded decisions and exports', async () => {
   const projectRoot = realpathSync(mkdtempSync(join(tmpdir(), 'historian-privacy-')))
   const data = join(projectRoot, 'archive')
   const identity = resolveProject(projectRoot)
   const archive = openArchive(data, identity)
   try {
-    archive.configure({ excludedPaths: ['private-work'], excerptBytes: 1024, automaticRequestsPerDay: 2 })
+    archive.configure({ excludedPaths: ['private-work'], excerptBytes: 1024 })
     const secrets = ['fixture-api-secret', 'fixture-url-password', 'fixture-pem-secret', 'fixture-private-file', 'fixture-raw-stdout', 'fixture-thinking', 'fixture-large-tail']
     const context = { projectRoot, sessionId: 'privacy-session', observedAt: Date.now(), turnId: 'main-turn', agentId: 'subagent-1' }
     const visible = 'We chose SQLite for portable history.'
@@ -245,27 +237,22 @@ test('a capture fixture keeps excluded input out of storage, diagnostics, model 
     })
     expect(writer.exitCode).toBe(0)
     expect(writer.stdout.toString() + writer.stderr.toString()).toBe('')
-    const prompts: string[] = []
-    const dispatch = async (input: string) => ({ exitCode: 0, stdout: JSON.stringify(archive.synthesize(JSON.parse(input).command)) })
-    const run = createSynthesisWorker()
-    const classify = async (job: { prompt: string }) => {
-      prompts.push(job.prompt)
-      return 'decision activity'
-    }
-    const complete = async (job: { prompt: string }) => {
-      prompts.push(job.prompt)
-      return { text: '{"claims":[],"relationships":[]}' }
-    }
+    const subagent = z.object({ id: z.uuid() }).parse(archive.history().map(row => row.receipt).find(receipt => 'sourceId' in receipt && receipt.sourceId === 'subagent'))
+    const decide = (statement: string, quote: string) => archive.decide(
+      archive.bind({ projectRoot, sessionId: 'privacy-session', toolUseId: crypto.randomUUID(), operation: 'record_decisions' }),
+      { claims: [{ key: 'storage', topic: 'Storage', statement, status: 'adopted', attribution: 'agent', confidence: 'explicit',
+        evidence: [{ evidenceId: subagent.id, quote }], rationale: null }], relationships: [] },
+    )
     archive.setPaused(true)
     expect(archive.capture(captureBatch.parse({ events: [{ ...payload.events[0], sourceId: 'paused-source' }] }).events)).toBe(0)
-    await run(async () => projectRoot, dispatch, classify, complete)
-    expect(prompts).toEqual([])
-    expect(archive.status().synthesis.used).toBe(0)
+    expect(() => decide('SQLite was chosen for portable history.', visible)).toThrow('historian_archive_paused')
     archive.setPaused(false)
-    await run(async () => projectRoot, dispatch, classify, complete)
-    expect(prompts).toHaveLength(2)
-    expect(prompts.every(prompt => prompt.includes(visible))).toBe(true)
-    expect(archive.status()).toMatchObject({ observations: 5, pending: 0, synthesis: { used: 2 } })
+    // A secret is never in the stored excerpt, so it cannot be quoted, and an excluded path cannot be restated.
+    expect(() => decide('SQLite was chosen for portable history.', 'API_KEY=' + secrets[0])).toThrow('historian_citation_invalid')
+    expect(() => decide('The design lives in private-work/design.md.', visible)).toThrow('historian_response_excluded_content')
+    expect(archive.status()).toMatchObject({ observations: 5, decisions: 0 })
+    expect(decide('SQLite was chosen for portable history.', visible)).toMatchObject({ state: 'done', duplicates: 0 })
+    expect(archive.status()).toMatchObject({ observations: 5, decisions: 1 })
     const rows = JSON.stringify(archive.history())
     const database = archiveFilename(data, identity.archiveId)
     const archiveBytes = readFileSync(database).toString('utf8') + readFileSync(database + '-wal').toString('utf8')
@@ -273,9 +260,9 @@ test('a capture fixture keeps excluded input out of storage, diagnostics, model 
     const bundle = z.object({ path: z.string() }).parse(archive.artifact(token, {}))
     const outputs = ['history.json', 'index.html', 'history.md', 'manifest.json'].map(file => readFileSync(join(bundle.path, file), 'utf8'))
     for (const secret of secrets) {
-      for (const sink of [rows, archiveBytes, ...prompts, ...outputs]) expect(sink).not.toContain(secret)
+      for (const sink of [rows, archiveBytes, ...outputs]) expect(sink).not.toContain(secret)
     }
-    for (const sink of [rows, ...prompts, ...outputs]) expect(sink).not.toContain('private-work')
+    for (const sink of [rows, ...outputs]) expect(sink).not.toContain('private-work')
     expect(outputs[0]).toContain('subagent-1')
     expect(outputs[1]).toContain('test · error')
     expect(outputs[1]).toContain('subagent-1</h3>')
