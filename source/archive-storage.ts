@@ -66,6 +66,18 @@ export class Database implements Disposable {
   }
 }
 
+/**
+ * Says whether another connection held the lock. SQLite reports several busy conditions, such as recovering the
+ * log while another process opens the same new archive. Bun names the exact one in `code` and numbers it in `errno`.
+ * Node numbers it in `errcode`. The low byte of the number is the busy code in every case.
+ */
+export function isBusy(error: unknown) {
+  if (!(error instanceof Error)) return false
+  const { code, errno, errcode } = error as Error & { code?: unknown; errno?: unknown; errcode?: unknown }
+  return (typeof code === 'string' && code.startsWith('SQLITE_BUSY')) ||
+    [errno, errcode].some(number => typeof number === 'number' && (number & 0xff) === sqliteBusy)
+}
+
 function enableWriteAheadLogging(database: Database) {
   const deadline = performance.now() + busyTimeoutMs
   const wait = new Int32Array(new SharedArrayBuffer(4))
@@ -79,10 +91,7 @@ function enableWriteAheadLogging(database: Database) {
         return
       } catch (error) {
         const remaining = deadline - performance.now()
-        const busy = error instanceof Error &&
-          (('code' in error && error.code === 'SQLITE_BUSY') ||
-            ('errcode' in error && typeof error.errcode === 'number' && (error.errcode & 0xff) === sqliteBusy))
-        if (!busy || remaining <= 0) throw error
+        if (!isBusy(error) || remaining <= 0) throw error
         Atomics.wait(wait, 0, 0, Math.min(10, remaining))
       }
     }
