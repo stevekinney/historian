@@ -268,9 +268,20 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         if (!kind) return artifactSnapshot(database, selection)
         // Notes people recorded are milestones too. They live beside the event index, so read every one in the range.
         const notes: RecordNote[] = []
+        // A note belongs to the repository and branch it was recorded in, so a selection by either narrows notes as it narrows events.
+        const recordedIn = database.query<{ worktree: string | null; branch: string | null; repository: string | null }, [string]>(`
+          SELECT json_extract(result, '$.worktreeRoot') AS worktree, json_extract(result, '$.branch') AS branch,
+            (SELECT repository FROM event_directories WHERE directory = json_extract(result, '$.worktreeRoot')) AS repository
+          FROM observations WHERE id = ?`)
+        const inPlace = (id: string) => {
+          if (!selection.repository && !selection.branch) return true
+          const place = recordedIn.get(id)
+          if (selection.branch && place?.branch !== selection.branch) return false
+          return !selection.repository || place?.repository === selection.repository || place?.worktree === selection.repository
+        }
         for (let offset: number | null = 0; offset !== null;) {
           const found = searchHistory(database, historyFilters.parse({ from: selection.from, to: selection.to, session: selection.session, limit: 100, offset }))
-          for (const match of found.matches) if (match.kind === 'note') notes.push({ id: match.id, at: match.recorded_at, session: match.session_id, text: match.excerpt })
+          for (const match of found.matches) if (match.kind === 'note' && inPlace(match.id)) notes.push({ id: match.id, at: match.recorded_at, session: match.session_id, text: match.excerpt })
           offset = found.nextOffset
         }
         return buildRecord(database, kind, selection, settings().excludedPaths, notes)

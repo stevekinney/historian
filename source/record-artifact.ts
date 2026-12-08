@@ -1,6 +1,6 @@
 import type { Database } from './archive-storage.ts'
 import { homedir } from 'node:os'
-import { basename } from 'node:path'
+import { basename, isAbsolute, join, normalize } from 'node:path'
 import { z } from 'zod'
 import { eachEvent, type RecordedEvent } from './event-index.ts'
 
@@ -51,9 +51,24 @@ function firstLine(value: string, limit = 140) {
 function place(event: RecordedEvent) {
   return [event.repository ? basename(event.repository) : null, event.branch].filter(Boolean).join(' · ')
 }
-function relative(path: string, ...roots: (string | null)[]) {
-  const root = roots.find(candidate => candidate && path.startsWith(candidate + '/'))
-  return portable(root ? path.slice(root.length + 1) : path)
+type ChangedFile = { key: string; repository: string | null; path: string }
+
+/** The files an edit event changed. A Codex patch names each file inside the patch, relative to where it ran. */
+function editedPaths(event: RecordedEvent) {
+  if (event.title !== 'apply_patch') return [event.title]
+  return [...event.body.matchAll(/^\*\*\* (?:Update|Add|Delete) File: (.+)$/gm)].map(match => (match[1] ?? '').trim()).filter(Boolean)
+}
+
+/**
+ * Gives a changed file one identity however it was reached: its repository and its path from the repository's root.
+ * The same file edited from two directories is one file, and same-named files in two repositories are two.
+ */
+function changedFile(path: string, event: RecordedEvent): ChangedFile {
+  const absolute = isAbsolute(path) || path.startsWith('~') || !event.directory ? path : normalize(join(event.directory, path))
+  const root = [event.repository, event.directory].find(candidate => candidate && absolute.startsWith(candidate + '/'))
+  const shown = root ? absolute.slice(root.length + 1) : absolute
+  const repository = root === event.repository ? event.repository : null
+  return { key: (repository ?? '') + '\n' + shown, repository, path: portable(shown) }
 }
 /** Reduces an error to its shape, so the same failure with a different number or path groups together. */
 function signature(event: RecordedEvent, error: string | null) {
@@ -86,11 +101,11 @@ export function buildRecord(database: Database, kind: RecordKind, input: unknown
   const milestones: Milestone[] = []
   const steps: Step[] = []
   const current = new Map<string, Step>()
-  const stepFiles = new Map<Step, Map<string, { changes: number; first: string }>>()
+  const stepFiles = new Map<Step, Map<string, { changes: number; first: string; file: ChangedFile }>>()
   const stepPlaces = new Map<Step, Set<string>>()
   const failures = new Map<string, Group>()
   const failedCommands = new Map<string, Group>()
-  const fileSteps = new Map<string, { steps: Set<string>; changes: number; example: string }>()
+  const fileSteps = new Map<string, { steps: Set<string>; changes: number; example: string; file: ChangedFile }>()
   const interruptions: { id: string; at: number; session: string; during: string | null; next: string | null }[] = []
   const awaiting = new Map<string, typeof interruptions[number]>()
   const lastAction = new Map<string, string>()
@@ -158,18 +173,21 @@ export function buildRecord(database: Database, kind: RecordKind, input: unknown
       if (event.outcome === 'success' && /\bgh pr merge\b/.test(event.body)) {
         milestones.push({ id: cite(event), at: event.at, type: 'merge', title: firstLine(portable(event.title)), where: place(event) })
       }
-    } else if (event.kind === 'edit') {
+    } else if (event.kind === 'edit' && event.outcome === 'success') {
+      // An edit that failed, was denied, or never returned changed nothing. It is counted with the failures and denials.
       counts.changes++
       step.counts.changes++
-      const path = relative(event.title, event.directory, event.repository)
-      const files = stepFiles.get(step)
-      const file = files?.get(path) ?? { changes: 0, first: event.id }
-      file.changes++
-      files?.set(path, file)
-      const reworked = fileSteps.get(path) ?? { steps: new Set<string>(), changes: 0, example: event.id }
-      reworked.steps.add(step.id)
-      reworked.changes++
-      fileSteps.set(path, reworked)
+      for (const path of editedPaths(event)) {
+        const changed = changedFile(path, event)
+        const files = stepFiles.get(step)
+        const file = files?.get(changed.key) ?? { changes: 0, first: event.id, file: changed }
+        file.changes++
+        files?.set(changed.key, file)
+        const reworked = fileSteps.get(changed.key) ?? { steps: new Set<string>(), changes: 0, example: event.id, file: changed }
+        reworked.steps.add(step.id)
+        reworked.changes++
+        fileSteps.set(changed.key, reworked)
+      }
     } else if (event.kind === 'subagent') {
       counts.subagents++
       step.counts.subagents++
@@ -220,20 +238,23 @@ export function buildRecord(database: Database, kind: RecordKind, input: unknown
     cited.set(note.id, { id: note.id, at: note.at, kind: 'note', title: firstLine(portable(note.text), 200), outcome: null, session: note.session, agent: null, where: '', commit: null })
   }
   milestones.sort((earlier, later) => earlier.at - later.at)
+  // With more than one repository in the record, a path says which repository it is in.
+  const shown = (file: ChangedFile) => repositories.size > 1 && file.repository ? basename(file.repository) + '/' + file.path : file.path
   for (const step of steps) {
     step.where = [...stepPlaces.get(step) ?? []].slice(0, 6)
-    step.files = [...stepFiles.get(step) ?? []].map(([path, file]) => ({ path, ...file })).sort((one, other) => other.changes - one.changes).slice(0, 20)
+    step.files = [...stepFiles.get(step)?.values() ?? []].map(({ file, ...entry }) => ({ path: shown(file), ...entry })).sort((one, other) => other.changes - one.changes).slice(0, 20)
   }
   const ranked = (groups: Map<string, Group>, minimum = 1) => [...groups.values()].filter(entry => entry.count >= minimum).sort((one, other) => other.count - one.count || one.first - other.first)
   return {
-    kind, selection, range: { first, last }, counts: { ...counts, sessions: sessions.size, steps: steps.length, notes: notes.length },
+    // The selection is published with the bundle, so a repository under the owner's home directory is shortened like every other path.
+    kind, selection: { ...selection, ...(selection.repository ? { repository: portable(selection.repository) } : {}) }, range: { first, last }, counts: { ...counts, sessions: sessions.size, steps: steps.length, notes: notes.length },
     repositories: [...repositories].map(([repository, events]) => ({ repository: portable(repository), events })).sort((one, other) => other.events - one.events),
     definitions, milestones, steps,
     obstacles: {
       failures: ranked(failures),
       repeatedFailures: ranked(failedCommands, 2),
-      reworkedFiles: [...fileSteps].filter(([, file]) => file.steps.size >= 3)
-        .map(([path, file]) => ({ path, steps: file.steps.size, changes: file.changes, example: file.example }))
+      reworkedFiles: [...fileSteps.values()].filter(file => file.steps.size >= 3)
+        .map(file => ({ path: shown(file.file), steps: file.steps.size, changes: file.changes, example: file.example }))
         .sort((one, other) => other.steps - one.steps || other.changes - one.changes).slice(0, 40),
       hardestSteps: steps.filter(step => step.counts.failures > 0).sort((one, other) => other.counts.failures - one.counts.failures).slice(0, 10)
         .map(step => ({ id: step.id, at: step.at, request: firstLine(step.request, 200), failures: step.counts.failures })),

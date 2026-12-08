@@ -194,3 +194,75 @@ test('an export carries no secret or home directory, narrows to its selection, p
     rmSync(directory, { recursive: true, force: true })
   }
 })
+
+test('a changed file is one file however it was reached, a failed edit changes nothing, and notes follow the selection', () => {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'historian-record-files-')))
+  const projectRoot = join(directory, 'project')
+  const store = join(directory, 'host-store')
+  const codexStore = join(directory, 'codex-store')
+  for (const folder of [join(projectRoot, 'src'), store, codexStore]) mkdirSync(folder, { recursive: true })
+  const git = (...args: string[]) => {
+    const result = Bun.spawnSync(['git', '-C', projectRoot, '-c', 'user.name=Historian', '-c', 'user.email=historian@example.invalid', ...args], {
+      env: { ...process.env, GIT_CONFIG_COUNT: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }, stdout: 'pipe', stderr: 'pipe',
+    })
+    if (result.exitCode !== 0) throw new Error(result.stderr.toString())
+  }
+  git('init', '--initial-branch=trunk')
+  git('commit', '--allow-empty', '-m', 'Fixture')
+  let clock = Date.parse('2026-11-30T09:00:00Z')
+  const stamp = () => new Date(clock += 60_000).toISOString()
+  const lines: object[] = []
+  const say = (uuid: string, text: string) => lines.push({ type: 'user', uuid, timestamp: stamp(), cwd: projectRoot, gitBranch: 'trunk', sessionId, origin: { kind: 'human' }, message: { role: 'user', content: text } })
+  const edit = (id: string, path: string, cwd: string, failed = false) => {
+    lines.push({ type: 'assistant', uuid: 'a-' + id, timestamp: stamp(), cwd, gitBranch: 'trunk', sessionId, message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Edit', input: { file_path: path, old_string: 'a', new_string: 'b' } }] } })
+    lines.push({ type: 'user', uuid: 'r-' + id, timestamp: stamp(), cwd, gitBranch: 'trunk', sessionId, toolUseResult: failed ? 'Error: String to replace not found' : { filePath: path, structuredPatch: [] },
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: failed ? 'Error: String to replace not found' : '', ...(failed ? { is_error: true } : {}) }] } })
+  }
+  const item = join(projectRoot, 'src', 'item.ts')
+  say('p1', 'First change.')
+  edit('e1', item, projectRoot)
+  say('p2', 'Second change, from the source folder.')
+  edit('e2', item, join(projectRoot, 'src'))
+  for (const round of [3, 4, 5]) {
+    say('p' + round, 'Try the other file, round ' + round + '.')
+    edit('f' + round, join(projectRoot, 'src', 'other.ts'), projectRoot, true)
+  }
+  writeFileSync(join(store, sessionId + '.jsonl'), lines.map(line => JSON.stringify(line)).join('\n') + '\n')
+  // A Codex session changes the same file a third time, in a patch that also adds a second file.
+  writeFileSync(join(codexStore, 'rollout-2026-11-30T12-00-00-codex-one.jsonl'), [
+    { timestamp: stamp(), type: 'session_meta', payload: { id: 'codex-one', cwd: projectRoot } },
+    { timestamp: stamp(), type: 'response_item', payload: { type: 'message', role: 'user', id: 'u1', content: [{ type: 'input_text', text: 'Patch it once more.' }] } },
+    { timestamp: stamp(), type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'call_patch', name: 'apply_patch', input: '*** Begin Patch\n*** Update File: src/item.ts\n-b\n+c\n*** Add File: docs/notes.md\n+hello\n*** End Patch' } },
+    { timestamp: stamp(), type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'call_patch', output: 'Exit code: 0\nOutput:\nSuccess' } },
+  ].map(line => JSON.stringify(line)).join('\n') + '\n')
+
+  const archive = openArchive(join(directory, 'archive'), resolveProject(projectRoot))
+  try {
+    archive.backfill(store, 'claude')
+    archive.backfill(codexStore, 'codex')
+    const bind = (operation: 'generate_artifact' | 'record_note') => archive.bind({ projectRoot, sessionId: 'reader', toolUseId: crypto.randomUUID(), operation })
+    archive.record('record_note', bind('record_note'), 'Keep the item in one file.')
+    const publish = (selection: Record<string, unknown>): RecordData =>
+      JSON.parse(readFileSync(join(publication.parse(archive.artifact(bind('generate_artifact'), selection)).path, 'history.json'), 'utf8'))
+
+    const review = publish({ kind: 'obstacles' })
+    // Three successful changes to one file, from two directories and two hosts, are one reworked file.
+    expect(review.obstacles.reworkedFiles).toEqual([expect.objectContaining({ path: 'src/item.ts', steps: 3, changes: 3 })])
+    expect(review.counts).toMatchObject({ changes: 3, failures: 3 })
+    const guide = publish({ kind: 'guide' })
+    expect(guide.steps.find(step => step.request === 'Patch it once more.')?.files.map(file => file.path).sort()).toEqual(['docs/notes.md', 'src/item.ts'])
+    expect(guide.steps.filter(step => step.request.startsWith('Try the other file')).flatMap(step => step.files)).toEqual([])
+
+    const notes = (selection: Record<string, unknown>) => publish({ kind: 'timeline', ...selection }).milestones.filter(milestone => milestone.type === 'note').length
+    expect(notes({})).toBe(1)
+    expect(notes({ repository: projectRoot })).toBe(1)
+    expect(notes({ branch: 'trunk' })).toBe(1)
+    expect(notes({ branch: 'another-branch' })).toBe(0)
+    expect(notes({ repository: join(directory, 'another-repository') })).toBe(0)
+    // The selection is published, so a repository under the home directory is shortened like every other path.
+    expect(publish({ kind: 'timeline', repository: join(homedir(), 'work', 'repository') }).selection.repository).toBe('~/work/repository')
+  } finally {
+    archive.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
