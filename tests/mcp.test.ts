@@ -147,17 +147,11 @@ test('a binding in another archive is refused unless its own project resolves to
   withStdio(async ({ project, archive, foreign, call, binding }) => {
     const data = join(project, '..', 'archive')
     const foreignArchive = archiveFilename(data, resolveProject(join(project, '..', 'foreign')).archiveId)
-    const contexts = [
-      JSON.stringify({ worktreeRoot: project }),
-      JSON.stringify({ worktreeRoot: join(project, '..', 'removed') }),
-      JSON.stringify({ worktreeRoot: 'relative' }),
-      'not json',
-    ]
-    for (const context of contexts) {
+    for (const root of [project, join(project, '..', 'removed'), 'relative']) {
       const token = binding('record_note', true)
       {
         using database = new Database(foreignArchive)
-        database.run('UPDATE bindings SET context = ? WHERE token = ?', [context, token])
+        database.run('UPDATE bindings SET project_root = ? WHERE token = ?', [root, token])
       }
       expect((await call('record_note', { text: 'Refused.' }, token)).structuredContent).toEqual({ code: 'historian_context_unavailable' })
       using database = new Database(foreignArchive, { readonly: true })
@@ -165,6 +159,24 @@ test('a binding in another archive is refused unless its own project resolves to
     }
     expect(archive.history()).toEqual([])
     expect(foreign.history()).toEqual([])
+  }))
+
+test('a note bound to a folder inside another repository is recorded in that repository', () =>
+  withStdio(async ({ project, call }) => {
+    const data = join(project, '..', 'archive')
+    const folder = join(project, '..', 'repository', 'packages', 'application')
+    mkdirSync(folder, { recursive: true })
+    expect(Bun.spawnSync(['git', 'init', '--quiet', join(project, '..', 'repository')]).exitCode).toBe(0)
+    const nested = openArchive(data, resolveProject(folder))
+    try {
+      const token = nested.bind({ projectRoot: folder, sessionId: 'session', toolUseId: randomUUID(), operation: 'record_note' })
+      const receipt = z.object({ id: z.uuid(), projectRoot: z.string() })
+        .parse((await call('record_note', { text: 'Recorded inside the repository.' }, token)).structuredContent)
+      expect(receipt.projectRoot).toBe(folder)
+      expect(nested.history().map(row => row.receipt.id)).toEqual([receipt.id])
+    } finally {
+      nested.close()
+    }
   }))
 
 test('an open Claude MCP connection retains evidence and accepts Codex writes after git init', () =>

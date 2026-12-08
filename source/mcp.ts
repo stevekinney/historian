@@ -81,8 +81,8 @@ export async function serveHistorian(dataDirectory: string, profile: 'owner' | '
     const issued = (archiveId: string) => {
       try {
         using database = new Database(archiveFilename(dataDirectory, archiveId), true)
-        return database.query<{ project_root: string; context: string }, [string, number]>(
-          'SELECT project_root, context FROM bindings WHERE token = ? AND expires_at > ?').get(token, Date.now())
+        return database.query<{ project_root: string }, [string, number]>(
+          'SELECT project_root FROM bindings WHERE token = ? AND expires_at > ?').get(token, Date.now())
       } catch {
         // An archive that cannot be read holds no binding this server can use.
         return null
@@ -99,11 +99,10 @@ export async function serveHistorian(dataDirectory: string, profile: 'owner' | '
       if (archiveId === launch.archiveId || !/^[\da-f]{64}$/.test(archiveId)) continue
       const binding = issued(archiveId)
       if (!binding) continue
-      // The directory the binding names must still resolve to the archive it was found in.
+      // The project the binding names must still resolve to the archive it was found in.
       let identity: ReturnType<typeof resolveProject> | undefined
       try {
-        const directory = z.object({ worktreeRoot: z.string().min(1) }).parse(JSON.parse(binding.context)).worktreeRoot
-        if (isAbsolute(directory)) identity = resolveProject(directory, dataDirectory)
+        identity = resolveProject(binding.project_root, dataDirectory)
       } catch {
         // A binding whose project cannot be resolved is refused below.
       }
