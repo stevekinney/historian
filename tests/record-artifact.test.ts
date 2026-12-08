@@ -227,12 +227,22 @@ test('a changed file is one file however it was reached, a failed edit changes n
     say('p' + round, 'Try the other file, round ' + round + '.')
     edit('f' + round, join(projectRoot, 'src', 'other.ts'), projectRoot, true)
   }
+  // One file changed in the main checkout, at a linked worktree's root and from a folder inside that worktree.
+  const linked = join(directory, 'linked')
+  git('worktree', 'add', '-q', linked)
+  mkdirSync(join(linked, 'src'))
+  say('p6', 'Change the shared file here.')
+  edit('g1', join(projectRoot, 'src', 'shared.ts'), projectRoot)
+  say('p7', 'Change it in the worktree.')
+  edit('g2', join(linked, 'src', 'shared.ts'), linked)
+  say('p8', 'Change it again, from the worktree source folder.')
+  edit('g3', join(linked, 'src', 'shared.ts'), join(linked, 'src'))
   writeFileSync(join(store, sessionId + '.jsonl'), lines.map(line => JSON.stringify(line)).join('\n') + '\n')
-  // A Codex session changes the same file a third time, in a patch that also adds a second file.
+  // A Codex session changes the same file a third time, in a patch that also adds a second file after a long first one.
   writeFileSync(join(codexStore, 'rollout-2026-11-30T12-00-00-codex-one.jsonl'), [
     { timestamp: stamp(), type: 'session_meta', payload: { id: 'codex-one', cwd: projectRoot } },
     { timestamp: stamp(), type: 'response_item', payload: { type: 'message', role: 'user', id: 'u1', content: [{ type: 'input_text', text: 'Patch it once more.' }] } },
-    { timestamp: stamp(), type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'call_patch', name: 'apply_patch', input: '*** Begin Patch\n*** Update File: src/item.ts\n-b\n+c\n*** Add File: docs/notes.md\n+hello\n*** End Patch' } },
+    { timestamp: stamp(), type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'call_patch', name: 'apply_patch', input: '*** Begin Patch\n*** Update File: src/item.ts\n-b\n+c\n' + '+a long line of the change\n'.repeat(400) + '*** Add File: docs/notes.md\n+hello\n*** End Patch' } },
     { timestamp: stamp(), type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'call_patch', output: 'Exit code: 0\nOutput:\nSuccess' } },
   ].map(line => JSON.stringify(line)).join('\n') + '\n')
 
@@ -247,8 +257,12 @@ test('a changed file is one file however it was reached, a failed edit changes n
 
     const review = publish({ kind: 'obstacles' })
     // Three successful changes to one file, from two directories and two hosts, are one reworked file.
-    expect(review.obstacles.reworkedFiles).toEqual([expect.objectContaining({ path: 'src/item.ts', steps: 3, changes: 3 })])
-    expect(review.counts).toMatchObject({ changes: 3, failures: 3 })
+    // So are three changes to one file reached through the main checkout and a linked worktree outside it.
+    expect(review.obstacles.reworkedFiles.sort((left, right) => left.path.localeCompare(right.path))).toEqual([
+      expect.objectContaining({ path: 'src/item.ts', steps: 3, changes: 3 }),
+      expect.objectContaining({ path: 'src/shared.ts', steps: 3, changes: 3 }),
+    ])
+    expect(review.counts).toMatchObject({ changes: 6, failures: 3 })
     const guide = publish({ kind: 'guide' })
     expect(guide.steps.find(step => step.request === 'Patch it once more.')?.files.map(file => file.path).sort()).toEqual(['docs/notes.md', 'src/item.ts'])
     expect(guide.steps.filter(step => step.request.startsWith('Try the other file')).flatMap(step => step.files)).toEqual([])

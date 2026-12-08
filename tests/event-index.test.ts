@@ -294,6 +294,18 @@ test('names the repository an event ran in, across linked worktrees, and remembe
   const where = () => Object.fromEntries(searchEvents(database, { kind: 'command' }).matches.map(match => [match.id.split(':').at(-1), match.repository]))
   expect(where()).toEqual({ toolu_main: repository, toolu_linked: repository, toolu_plain: null, toolu_gone: null })
   expect(searchEvents(database, { repository }).matches).toHaveLength(2)
+  // Each directory keeps the root of its own checkout, so a file in a linked worktree can be named from that root.
+  const roots = () => Object.fromEntries(database.query<{ directory: string; root: string | null }, []>('SELECT directory, root FROM event_directories').all().map(place => [place.directory, place.root]))
+  expect(roots()).toEqual({ [repository]: repository, [linked]: linked, [plain]: null, [join(projectRoot, 'gone')]: null })
+
+  // An index that recorded directories without their roots asks again, and keeps what it knew about each event.
+  database.exec('DROP TABLE event_directories; CREATE TABLE event_directories (directory TEXT PRIMARY KEY, repository TEXT)')
+  {
+    using reopened = openArchiveDatabase(data, identity.archiveId)
+    indexSessions(reopened, data, identity.archiveId)
+    expect(reopened.query<{ root: string }, [string]>('SELECT root FROM event_directories WHERE directory = ?').get(linked)?.root).toBe(linked)
+  }
+  expect(where()).toMatchObject({ toolu_linked: repository })
 
   git('worktree', 'remove', '--force', linked)
   indexSessions(database, data, identity.archiveId, { rebuild: true })

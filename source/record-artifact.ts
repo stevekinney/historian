@@ -53,21 +53,16 @@ function place(event: RecordedEvent) {
 }
 type ChangedFile = { key: string; repository: string | null; path: string }
 
-/** The files an edit event changed. A Codex patch names each file inside the patch, relative to where it ran. */
-function editedPaths(event: RecordedEvent) {
-  if (event.title !== 'apply_patch') return [event.title]
-  return [...event.body.matchAll(/^\*\*\* (?:Update|Add|Delete) File: (.+)$/gm)].map(match => (match[1] ?? '').trim()).filter(Boolean)
-}
-
 /**
  * Gives a changed file one identity however it was reached: its repository and its path from the repository's root.
- * The same file edited from two directories is one file, and same-named files in two repositories are two.
+ * The same file edited from two directories or two checkouts is one file, and same-named files in two repositories are two.
  */
 function changedFile(path: string, event: RecordedEvent): ChangedFile {
   const absolute = isAbsolute(path) || path.startsWith('~') || !event.directory ? path : normalize(join(event.directory, path))
-  const root = [event.repository, event.directory].find(candidate => candidate && absolute.startsWith(candidate + '/'))
+  // The checkout's own root comes first: a linked worktree's files are named from it, wherever the worktree sits.
+  const root = [event.root, event.repository, event.directory].find(candidate => candidate && absolute.startsWith(candidate + '/'))
   const shown = root ? absolute.slice(root.length + 1) : absolute
-  const repository = root === event.repository ? event.repository : null
+  const repository = root && (root === event.root || root === event.repository) ? event.repository : null
   return { key: (repository ?? '') + '\n' + shown, repository, path: portable(shown) }
 }
 /** Reduces an error to its shape, so the same failure with a different number or path groups together. */
@@ -177,7 +172,7 @@ export function buildRecord(database: Database, kind: RecordKind, input: unknown
       // An edit that failed, was denied, or never returned changed nothing. It is counted with the failures and denials.
       counts.changes++
       step.counts.changes++
-      for (const path of editedPaths(event)) {
+      for (const path of event.paths) {
         const changed = changedFile(path, event)
         const files = stepFiles.get(step)
         const file = files?.get(changed.key) ?? { changes: 0, first: event.id, file: changed }

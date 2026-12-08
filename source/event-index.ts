@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, normalize } from 'node:path'
+import { dirname, isAbsolute, join, normalize, relative } from 'node:path'
 import { z } from 'zod'
 import { projectExcerpt, projectRedaction } from './capture-record.ts'
 import type { Database } from './archive-storage.ts'
@@ -35,6 +35,9 @@ export function initializeEventIndex(database: Database) {
     if (columns.length && (!columns.includes('repository') || !searchable || !carriesState)) {
       database.exec('DROP TABLE IF EXISTS events_text; DROP TABLE IF EXISTS events; DROP TABLE IF EXISTS indexed_files;')
     }
+    // Directories recorded before their checkout's root was kept are asked again; the events keep their repository.
+    const places = database.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('event_directories')`).all().map(column => column.name)
+    if (places.length && !places.includes('root')) database.exec('DROP TABLE event_directories')
     initializePreservation(database)
     database.exec(`
       CREATE TABLE IF NOT EXISTS events (
@@ -58,8 +61,9 @@ export function initializeEventIndex(database: Database) {
         INSERT INTO events_text (events_text, rowid, title, body) VALUES ('delete', old.rowid, old.title, old.body);
         INSERT INTO events_text (rowid, title, body) VALUES (new.rowid, new.title, new.body);
       END;
-      -- Which repository a directory belonged to when it was first indexed. Kept across rebuilds, because a worktree may be gone later.
-      CREATE TABLE IF NOT EXISTS event_directories (directory TEXT PRIMARY KEY, repository TEXT);
+      -- Which repository a directory belonged to when it was first indexed, and the root of the checkout it sat in.
+      -- Kept across rebuilds, because a worktree may be gone later.
+      CREATE TABLE IF NOT EXISTS event_directories (directory TEXT PRIMARY KEY, repository TEXT, root TEXT);
       CREATE TABLE IF NOT EXISTS indexed_files (
         session_id TEXT NOT NULL, relative_path TEXT NOT NULL, indexed_bytes INTEGER NOT NULL, lines INTEGER NOT NULL,
         state TEXT,
@@ -426,7 +430,7 @@ function resolveRepositories(database: Database, batch = 400) {
     SELECT DISTINCT directory FROM events
     WHERE directory IS NOT NULL AND directory NOT IN (SELECT directory FROM event_directories) LIMIT ?
   `)
-  const save = database.prepare('INSERT OR IGNORE INTO event_directories VALUES (?, ?)')
+  const save = database.prepare('INSERT OR IGNORE INTO event_directories VALUES (?, ?, ?)')
   // Every directory read is recorded, with a repository or without one, so each round leaves fewer and the loop ends.
   for (let unresolved = pending.all(batch); unresolved.length; unresolved = pending.all(batch)) {
     // Ask Git before opening the write, so a slow repository never holds the archive's lock.
@@ -434,20 +438,37 @@ function resolveRepositories(database: Database, batch = 400) {
       let path = directory.startsWith('~') ? join(homedir(), directory.slice(1)) : directory
       // A removed worktree often sat inside its repository, so ask from the nearest folder that still exists.
       while (isAbsolute(path) && path !== dirname(path) && !existsSync(path)) path = dirname(path)
-      if (!isAbsolute(path) || !existsSync(path)) return { directory, repository: null }
-      const git = spawnSync('git', ['--no-optional-locks', '-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      if (!isAbsolute(path) || !existsSync(path)) return { directory, repository: null, root: null }
+      const git = spawnSync('git', ['--no-optional-locks', '-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'], {
         encoding: 'utf8', timeout: 2000, env: { ...process.env, LC_ALL: 'C' },
       })
-      const common = git.status === 0 ? git.stdout.trim() : ''
+      const [common = '', top = ''] = git.status === 0 ? git.stdout.trim().split('\n') : []
       // Linked worktrees share one common directory, so they resolve to the repository they belong to.
-      return { directory, repository: common ? common.endsWith('/.git') ? dirname(common) : common : null }
+      return { directory, repository: common ? common.endsWith('/.git') ? dirname(common) : common : null, root: checkoutRoot(directory, path, top) }
     })
     database.transaction(() => {
-      for (const { directory, repository } of resolved) save.run(directory, repository)
+      for (const { directory, repository, root } of resolved) save.run(directory, repository, root)
     })
   }
   database.transaction(() => database.exec(`UPDATE events SET repository = (SELECT repository FROM event_directories WHERE event_directories.directory = events.directory)
     WHERE directory IS NOT NULL AND repository IS NULL AND directory IN (SELECT directory FROM event_directories WHERE repository IS NOT NULL)`))
+}
+
+/**
+ * The root of the checkout a directory sits in, written the way the directory is. A linked worktree's files are
+ * named from this root, so a file is the same file in every checkout of its repository.
+ */
+function checkoutRoot(directory: string, path: string, top: string) {
+  if (!top) return null
+  let inside: string
+  try {
+    inside = relative(top, realpathSync(path))
+  } catch {
+    return null
+  }
+  if (!inside) return directory
+  // A folder that no longer exists was asked from one above it, which says nothing about where it sat.
+  return !inside.startsWith('..') && !isAbsolute(inside) && directory.endsWith('/' + inside) ? directory.slice(0, -inside.length - 1) : null
 }
 
 const label = z.string().min(1).max(128)
@@ -499,7 +520,22 @@ export function searchEvents(database: Database, input: unknown, excludedPaths: 
   }
 }
 
-export type RecordedEvent = ReturnType<typeof summarize> & { body: string; error: string | null; answers: string | null }
+export type RecordedEvent = ReturnType<typeof summarize> & {
+  body: string; error: string | null; answers: string | null
+  /** The root of the checkout the event ran in, when Git could still say. */
+  root: string | null
+  /** Every file a change names, read from the whole change before its text is shortened. */
+  paths: string[]
+}
+
+/** The files a change names. A Codex patch names each file inside the patch, relative to where it ran. */
+function changedPaths(row: EventRow, excludedPaths: readonly string[]) {
+  if (row.kind !== 'edit') return []
+  const paths = row.title === 'apply_patch'
+    ? [...row.body.matchAll(/^\*\*\* (?:Update|Add|Delete) File: (.+)$/gm)].map(match => (match[1] ?? '').trim()).filter(Boolean)
+    : [row.title]
+  return paths.map(path => projectExcerpt(path, excludedPaths, 4096))
+}
 
 /**
  * Reads every event a selection matches, oldest first, already redacted. An export reads the record through this,
@@ -507,14 +543,18 @@ export type RecordedEvent = ReturnType<typeof summarize> & { body: string; error
  */
 export function* eachEvent(database: Database, input: unknown, excludedPaths: readonly string[] = [], bodyBytes = 2048): Generator<RecordedEvent> {
   let after: string | undefined
+  let roots: Map<string, string> | undefined
   do {
     const { rows, next } = eventPage(database, eventFilters.parse({ ...record(input), order: 'oldest', limit: 500, after }))
+    roots ??= new Map(database.query<{ directory: string; root: string }, []>('SELECT directory, root FROM event_directories WHERE root IS NOT NULL').all().map(place => [place.directory, place.root]))
     for (const row of rows) {
       const detail = row.detail ? record(JSON.parse(row.detail)) : {}
       const failed = row.outcome === 'error' || row.outcome === 'denied'
       yield {
         ...summarize(row, excludedPaths),
         body: projectExcerpt(row.body, excludedPaths, bodyBytes),
+        root: excludePath(row.directory ? roots.get(row.directory) ?? null : null, excludedPaths),
+        paths: changedPaths(row, excludedPaths),
         error: failed && text(detail.output) ? projectExcerpt(text(detail.output), excludedPaths, 400) : null,
         answers: detail.answers ? projectExcerpt(Object.values(record(detail.answers)).map(String).join('; '), excludedPaths, 400) : null,
       }
