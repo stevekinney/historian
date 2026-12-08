@@ -28,7 +28,8 @@ export function initializeEventIndex(database: Database) {
   // The index is derived, so one built by an earlier layout is dropped and read again from the preserved files.
   const columns = database.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('events')`).all().map(column => column.name)
   const searchable = database.query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE name = 'events_text'`).get()
-  if (columns.length && (!columns.includes('repository') || !searchable)) {
+  const carriesState = database.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('indexed_files') WHERE name = 'state'`).get()
+  if (columns.length && (!columns.includes('repository') || !searchable || !carriesState)) {
     database.exec('DROP TABLE IF EXISTS events_text; DROP TABLE IF EXISTS events; DROP TABLE IF EXISTS indexed_files;')
   }
   initializePreservation(database)
@@ -58,6 +59,7 @@ export function initializeEventIndex(database: Database) {
     CREATE TABLE IF NOT EXISTS event_directories (directory TEXT PRIMARY KEY, repository TEXT);
     CREATE TABLE IF NOT EXISTS indexed_files (
       session_id TEXT NOT NULL, relative_path TEXT NOT NULL, indexed_bytes INTEGER NOT NULL, lines INTEGER NOT NULL,
+      state TEXT,
       PRIMARY KEY (session_id, relative_path)
     );
   `)
@@ -219,13 +221,14 @@ function claudeLine(line: Json, subagent: boolean): Parsed {
 }
 
 /** Turns one Codex session line into events. `state` carries the directory the latest turn context named. */
-function codexLine(line: Json, state: { cwd: string | null }): Parsed {
+function codexLine(line: Json, state: { cwd: string | null }, sequence: number): Parsed {
   const drafts: Draft[] = []
   const updates: Update[] = []
   const payload = record(line.payload)
   const at = time(line.timestamp)
   const base = { occurred_at: at, tool: null, outcome: null, directory: state.cwd, branch: null, commit_id: null, parent_id: null, detail: null }
-  const ordinal = String(line.ordinal ?? at)
+  // A message with no ID of its own is named by its place in the file, which two messages never share.
+  const ordinal = typeof line.ordinal === 'number' || typeof line.ordinal === 'string' ? String(line.ordinal) : 'line-' + sequence
   if (line.type === 'session_meta' || line.type === 'turn_context') {
     if (typeof payload.cwd === 'string') state.cwd = payload.cwd
   } else if (line.type === 'event_msg' && (payload.type === 'task_started' || payload.type === 'task_complete')) {
@@ -279,11 +282,11 @@ function codexLine(line: Json, state: { cwd: string | null }): Parsed {
 export function indexSessions(database: Database, dataDirectory: string, archiveId: string, options: { rebuild?: boolean } = {}) {
   initializeEventIndex(database)
   if (options.rebuild) database.transaction(() => database.exec('DELETE FROM events; DELETE FROM indexed_files;'))
-  const files = database.query<{ session_id: string; relative_path: string; host: string; source_bytes: number; indexed_bytes: number | null; lines: number | null }, []>(`
-    SELECT preserved.session_id, preserved.relative_path, preserved.host, preserved.source_bytes, indexed.indexed_bytes, indexed.lines
+  const files = database.query<{ session_id: string; relative_path: string; host: string; source_bytes: number; indexed_bytes: number | null; lines: number | null; state: string | null }, []>(`
+    SELECT preserved.session_id, preserved.relative_path, preserved.host, preserved.source_bytes, indexed.indexed_bytes, indexed.lines, indexed.state
     FROM preserved_files AS preserved
     LEFT JOIN indexed_files AS indexed ON indexed.session_id = preserved.session_id AND indexed.relative_path = preserved.relative_path
-    WHERE preserved.relative_path LIKE '%.jsonl' AND coalesce(indexed.indexed_bytes, -1) < preserved.source_bytes
+    WHERE preserved.relative_path LIKE '%.jsonl' AND coalesce(indexed.indexed_bytes, -1) != preserved.source_bytes
     ORDER BY preserved.session_id, preserved.relative_path
   `).all()
   const summary = { files: 0, events: 0 }
@@ -295,13 +298,42 @@ export function indexSessions(database: Database, dataDirectory: string, archive
   const callOf = database.query<{ id: string }, [string]>(`SELECT id FROM events WHERE source_id = ? AND kind != 'commit' LIMIT 1`)
   const commandOf = database.query<{ kind: string; body: string; directory: string | null; branch: string | null; occurred_at: number }, [string]>(
     'SELECT kind, body, directory, branch, occurred_at FROM events WHERE id = ?')
-  const holds = database.query<{ held: number }, [string, string]>(
-    `SELECT count(*) AS held FROM preserved_files WHERE session_id IN (?, ?) AND relative_path = 'transcript.jsonl'`)
+  const holds = database.query<{ held: number }, [string, string, string]>(
+    `SELECT count(*) AS held FROM preserved_files WHERE session_id IN (?, ?, ?) AND relative_path = 'transcript.jsonl'`)
   const known = new Map<string, boolean>()
   const held = (session: string) => {
-    if (!known.has(session)) known.set(session, (holds.get(session, 'claude:' + session)?.held ?? 0) > 0)
+    if (!known.has(session)) known.set(session, (holds.get(session, 'claude:' + session, 'classic:' + session)?.held ?? 0) > 0)
     return known.get(session) ?? false
   }
+  type IndexedFile = (typeof files)[number]
+  type Pending = { file: IndexedFile; agent: string | null; sequence: number; update: Update; committed: boolean }
+  /** Records a call's result on the event of the call. Says false when no event of that call is indexed yet. */
+  function applyUpdate({ file, agent, sequence, update, committed }: Pending) {
+    const output = update.output.length > outputLimit ? update.output.slice(0, outputLimit) : update.output
+    const patch = JSON.stringify({ ...update.extra, output, outputLength: update.output.length })
+    let id = file.session_id + ':' + update.key
+    if (!complete.run(update.outcome, update.body ?? null, patch, id).changes) {
+      // A fork can receive the result of a call its parent made, and that call's event belongs to the parent.
+      const inherited = callOf.get(update.key)?.id
+      if (!inherited) return false
+      id = inherited
+      complete.run(update.outcome, update.body ?? null, patch, id)
+    }
+    if (update.outcome !== 'success' || committed) return true
+    // A quiet commit prints nothing, so its subject comes from the command and its ID from any log line that repeats it.
+    const command = commandOf.get(id)
+    const subject = command?.kind === 'command' ? quietCommitSubject(command.body) : undefined
+    if (!command || subject === undefined) return true
+    const escaped = subject.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const commit = subject ? new RegExp('^([0-9a-f]{7,40}) ' + escaped, 'm').exec(update.output)?.[1] ?? null : null
+    const result = insert.run(id + ':commit:' + (commit ?? 'unprinted'), file.session_id, file.relative_path, update.key, sequence, command.occurred_at,
+      'commit', 'tool', agent, 'git', 'success', command.directory, command.branch, commit, id, short(subject) || (/\s--amend\b/.test(command.body) ? 'Amend the previous commit' : 'Commit (message not on the command line)'),
+      subject, null)
+    summary.events += Number(result.changes)
+    return true
+  }
+  // A result whose call is not indexed yet: its call sits in a file read later, such as a parent that sorts after its fork.
+  const waiting: Pending[] = []
   for (const file of files) {
     const bytes = preservedFile(database, dataDirectory, archiveId, file.session_id, file.relative_path)
     if (!bytes) continue
@@ -311,15 +343,14 @@ export function indexSessions(database: Database, dataDirectory: string, archive
     const end = bytes.lastIndexOf(0x0a) + 1
     if (end <= start && !restart) continue
     const agent = /^(?:subagents|agents)\/(?:agent-)?(.+)\.jsonl$/.exec(file.relative_path)?.[1] ?? null
-    const state = { cwd: null as string | null }
+    // What a later line needs from the earlier ones is kept with the file, so only new lines are ever read:
+    // the directory a Codex turn named, and how many opening lines a Codex agent's file copied from its parent.
+    const carried = restart ? {} : record(JSON.parse(file.state ?? '{}'))
+    const state = { cwd: typeof carried.cwd === 'string' ? carried.cwd : null, inherited: typeof carried.inherited === 'number' ? carried.inherited : 0 }
     let sequence = restart ? 0 : file.lines ?? 0
     database.transaction(() => {
       if (restart && file.indexed_bytes !== null) database.run('DELETE FROM events WHERE session_id = ? AND source_file = ?', [file.session_id, file.relative_path])
-      // A Codex line's directory comes from an earlier line, so its files are read from the top and only new lines emit.
-      const from = file.host === 'codex' ? 0 : start
-      const seen = sequence
-      if (file.host === 'codex') sequence = 0
-      for (const raw of bytes.subarray(from, Math.max(from, end)).toString('utf8').split('\n')) {
+      for (const raw of bytes.subarray(start, Math.max(start, end)).toString('utf8').split('\n')) {
         if (!raw) continue
         sequence++
         let line: Json
@@ -331,46 +362,39 @@ export function indexSessions(database: Database, dataDirectory: string, archive
         // A forked or resumed session's file begins with a copy of its parent's lines, each still naming the parent.
         // Those events belong to the parent, so they are indexed once, from the parent's own file when the archive holds it.
         const owner = file.host === 'claude' ? text(line.sessionId) : ''
-        if (owner && owner !== file.session_id.replace(/^claude:/, '') && held(owner)) continue
-        const parsed = file.host === 'codex' ? codexLine(line, state) : claudeLine(line, agent !== null)
-        if (file.host === 'codex' && sequence <= seen) continue
+        if (owner && owner !== file.session_id.replace(/^(?:claude|classic):/, '') && held(owner)) continue
+        if (file.host === 'codex' && sequence === 1 && line.type === 'session_meta') {
+          const boundary = record(line.payload).subagent_history_start_ordinal
+          if (typeof boundary === 'number' && Number.isInteger(boundary) && boundary > 0) state.inherited = boundary
+        }
+        const parsed = file.host === 'codex' ? codexLine(line, state, sequence) : claudeLine(line, agent !== null)
+        // Codex copies its parent's records into an agent's file before this line. They set the directory and emit nothing.
+        if (file.host === 'codex' && sequence <= state.inherited) continue
         for (const draft of parsed.drafts) {
           const { key, ...event } = draft
+          if (event.kind === 'commit' && event.parent_id && event.directory === null) {
+            // A printed commit ran where its command ran, which the result line does not repeat.
+            const call = commandOf.get(file.session_id + ':' + event.parent_id) ?? commandOf.get(callOf.get(event.parent_id)?.id ?? '')
+            event.directory = call?.directory ?? null
+          }
           const result = insert.run(file.session_id + ':' + key, file.session_id, file.relative_path, event.source_id, sequence, event.occurred_at,
             event.kind, event.actor, agent, event.tool, event.outcome, event.directory, event.branch, event.commit_id,
             event.parent_id ? file.session_id + ':' + event.parent_id : null, event.title, event.body, event.detail)
           summary.events += Number(result.changes)
         }
         for (const update of parsed.updates) {
-          const output = update.output.length > outputLimit ? update.output.slice(0, outputLimit) : update.output
-          const patch = JSON.stringify({ ...update.extra, output, outputLength: update.output.length })
-          let id = file.session_id + ':' + update.key
-          if (!complete.run(update.outcome, update.body ?? null, patch, id).changes) {
-            // A fork can receive the result of a call its parent made, and that call's event belongs to the parent.
-            const inherited = callOf.get(update.key)?.id
-            if (!inherited) continue
-            id = inherited
-            complete.run(update.outcome, update.body ?? null, patch, id)
-          }
-          if (update.outcome !== 'success' || parsed.drafts.some(draft => draft.kind === 'commit' && draft.parent_id === update.key)) continue
-          // A quiet commit prints nothing, so its subject comes from the command and its ID from any log line that repeats it.
-          const command = commandOf.get(id)
-          const subject = command?.kind === 'command' ? quietCommitSubject(command.body) : undefined
-          if (!command || subject === undefined) continue
-          const escaped = subject.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-          const commit = subject ? new RegExp('^([0-9a-f]{7,40}) ' + escaped, 'm').exec(update.output)?.[1] ?? null : null
-          const result = insert.run(id + ':commit:' + (commit ?? 'unprinted'), file.session_id, file.relative_path, update.key, sequence, command.occurred_at,
-            'commit', 'tool', agent, 'git', 'success', command.directory, command.branch, commit, id, short(subject) || (/\s--amend\b/.test(command.body) ? 'Amend the previous commit' : 'Commit (message not on the command line)'), subject, null)
-          summary.events += Number(result.changes)
+          const pending = { file, agent, sequence, update, committed: parsed.drafts.some(draft => draft.kind === 'commit' && draft.parent_id === update.key) }
+          if (!applyUpdate(pending)) waiting.push(pending)
         }
       }
-      database.run(`INSERT INTO indexed_files VALUES (?, ?, ?, ?) ON CONFLICT (session_id, relative_path)
-        DO UPDATE SET indexed_bytes = excluded.indexed_bytes, lines = excluded.lines`,
-      [file.session_id, file.relative_path, end, sequence])
+      database.run(`INSERT INTO indexed_files VALUES (?, ?, ?, ?, ?) ON CONFLICT (session_id, relative_path)
+        DO UPDATE SET indexed_bytes = excluded.indexed_bytes, lines = excluded.lines, state = excluded.state`,
+      [file.session_id, file.relative_path, end, sequence, JSON.stringify(state)])
     })
     summary.files++
   }
-  if (summary.events || options.rebuild) resolveRepositories(database)
+  if (waiting.length) database.transaction(() => waiting.forEach(applyUpdate))
+  resolveRepositories(database)
   return summary
 }
 
@@ -391,30 +415,33 @@ export function eventIndexStatus(database: Database) {
 }
 
 /** Names the repository of each directory events ran in, asking Git once per directory that still exists. */
-function resolveRepositories(database: Database, limit = 400) {
-  const unresolved = database.query<{ directory: string }, [number]>(`
+function resolveRepositories(database: Database, batch = 400) {
+  const pending = database.query<{ directory: string }, [number]>(`
     SELECT DISTINCT directory FROM events
     WHERE directory IS NOT NULL AND directory NOT IN (SELECT directory FROM event_directories) LIMIT ?
-  `).all(limit)
-  // Ask Git before opening the write, so a slow repository never holds the archive's lock.
-  const resolved = unresolved.map(({ directory }) => {
-    let path = directory.startsWith('~') ? join(homedir(), directory.slice(1)) : directory
-    // A removed worktree often sat inside its repository, so ask from the nearest folder that still exists.
-    while (isAbsolute(path) && path !== dirname(path) && !existsSync(path)) path = dirname(path)
-    if (!isAbsolute(path) || !existsSync(path)) return { directory, repository: null }
-    const git = spawnSync('git', ['--no-optional-locks', '-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
-      encoding: 'utf8', timeout: 2000, env: { ...process.env, LC_ALL: 'C' },
-    })
-    const common = git.status === 0 ? git.stdout.trim() : ''
-    // Linked worktrees share one common directory, so they resolve to the repository they belong to.
-    return { directory, repository: common ? common.endsWith('/.git') ? dirname(common) : common : null }
-  })
+  `)
   const save = database.prepare('INSERT OR IGNORE INTO event_directories VALUES (?, ?)')
-  database.transaction(() => {
-    for (const { directory, repository } of resolved) save.run(directory, repository)
-    database.exec(`UPDATE events SET repository = (SELECT repository FROM event_directories WHERE event_directories.directory = events.directory)
-      WHERE directory IS NOT NULL AND repository IS NULL`)
-  })
+  // Every directory read is recorded, with a repository or without one, so each round leaves fewer and the loop ends.
+  for (let unresolved = pending.all(batch); unresolved.length; unresolved = pending.all(batch)) {
+    // Ask Git before opening the write, so a slow repository never holds the archive's lock.
+    const resolved = unresolved.map(({ directory }) => {
+      let path = directory.startsWith('~') ? join(homedir(), directory.slice(1)) : directory
+      // A removed worktree often sat inside its repository, so ask from the nearest folder that still exists.
+      while (isAbsolute(path) && path !== dirname(path) && !existsSync(path)) path = dirname(path)
+      if (!isAbsolute(path) || !existsSync(path)) return { directory, repository: null }
+      const git = spawnSync('git', ['--no-optional-locks', '-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
+        encoding: 'utf8', timeout: 2000, env: { ...process.env, LC_ALL: 'C' },
+      })
+      const common = git.status === 0 ? git.stdout.trim() : ''
+      // Linked worktrees share one common directory, so they resolve to the repository they belong to.
+      return { directory, repository: common ? common.endsWith('/.git') ? dirname(common) : common : null }
+    })
+    database.transaction(() => {
+      for (const { directory, repository } of resolved) save.run(directory, repository)
+    })
+  }
+  database.transaction(() => database.exec(`UPDATE events SET repository = (SELECT repository FROM event_directories WHERE event_directories.directory = events.directory)
+    WHERE directory IS NOT NULL AND repository IS NULL AND directory IN (SELECT directory FROM event_directories WHERE repository IS NOT NULL)`))
 }
 
 const label = z.string().min(1).max(128)
@@ -441,10 +468,15 @@ function matchExpression(query: string) {
 
 type EventRow = IndexedEvent & { rowid: number }
 
+/** Applies the owner's path exclusions to a path an event carries as metadata, as they apply to its text. */
+function excludePath(path: string | null, excludedPaths: readonly string[]) {
+  return path === null || !excludedPaths.length ? path : projectRedaction(path, excludedPaths)
+}
+
 function summarize(row: EventRow, excludedPaths: readonly string[]) {
   return {
     id: row.id, at: row.occurred_at, session: row.session_id, agent: row.agent_id, kind: row.kind, actor: row.actor,
-    tool: row.tool, outcome: row.outcome, directory: row.directory, repository: row.repository, branch: row.branch,
+    tool: row.tool, outcome: row.outcome, directory: excludePath(row.directory, excludedPaths), repository: excludePath(row.repository, excludedPaths), branch: row.branch,
     commit: row.commit_id, parent: row.parent_id, title: projectExcerpt(row.title, excludedPaths, 320),
   }
 }
@@ -529,12 +561,26 @@ export function getEvent(database: Database, input: unknown, excludedPaths: read
   const children = database.query<EventRow, [string]>('SELECT rowid AS rowid, * FROM events WHERE parent_id = ? ORDER BY occurred_at, rowid').all(row.id)
   // Redact the whole body before cutting a window, so a window can never start in the middle of a secret.
   const body = projectRedaction(row.body, excludedPaths)
-  const window = Buffer.from(body).subarray(selection.offset, selection.offset + selection.maximumBytes)
+  const whole = Buffer.from(body)
+  // A window begins and ends between characters, so a character that straddles a boundary is read whole by the next window.
+  const boundary = (offset: number) => {
+    let at = Math.min(offset, whole.length)
+    while (at > 0 && at < whole.length && (whole[at]! & 0xc0) === 0x80) at--
+    return at
+  }
+  const from = boundary(selection.offset)
+  let to = boundary(from + selection.maximumBytes)
+  // A window too small for the character it starts on still takes that character, so reading always moves forward.
+  if (to <= from && from < whole.length) {
+    to = from + 1
+    while (to < whole.length && (whole[to]! & 0xc0) === 0x80) to++
+  }
+  const window = whole.subarray(from, to)
   return {
     ...summarize(row, excludedPaths),
-    body: new TextDecoder('utf-8', { ignoreBOM: true }).decode(window).replace(/^\uFFFD+|\uFFFD+$/g, ''),
-    bodyBytes: Buffer.byteLength(body),
-    next: selection.offset + window.length < Buffer.byteLength(body) ? selection.offset + window.length : null,
+    body: window.toString('utf8'),
+    bodyBytes: whole.length,
+    next: to < whole.length ? to : null,
     ...(output ? { output: projectExcerpt(output, excludedPaths, selection.maximumBytes), outputLength: detail.outputLength ?? output.length } : {}),
     ...(detail.answers ? { answers: projectExcerpt(JSON.stringify(detail.answers), excludedPaths, 32_768) } : {}),
     ...(typeof detail.childAgentId === 'string' ? { childAgent: detail.childAgentId } : {}),
