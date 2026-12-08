@@ -14,6 +14,7 @@ const chunkBytes = 8 * 1024 * 1024
 const fingerprintBytes = 4096
 const maximumFiles = 10_000
 const maximumDepth = 6
+const agentsPerRequest = 256
 const staleLockMs = 120_000
 const sessionPattern = /^\w[\w.:-]{0,127}$/
 const segmentPattern = /^[\w.@+ -]{1,255}$/
@@ -22,7 +23,7 @@ export const preserveRequest = z.object({
   sessionId: z.string().regex(sessionPattern),
   host: z.enum(['claude', 'codex']),
   transcriptPath: z.string().min(1).max(4096).refine(isAbsolute),
-  agentTranscriptPaths: z.array(z.string().min(1).max(4096).refine(isAbsolute)).max(256).optional(),
+  agentTranscriptPaths: z.array(z.string().min(1).max(4096).refine(isAbsolute)).max(agentsPerRequest).optional(),
 })
 export type PreserveRequest = z.infer<typeof preserveRequest>
 export type PreserveOptions = {
@@ -374,7 +375,14 @@ function codexFile(path: string): CodexFile | undefined {
 function codexFiles(directory: string) {
   const found: string[] = []
   function walk(folder: string, depth: number) {
-    for (const entry of readdirSync(folder, { withFileTypes: true }).sort((left, right) => left.name < right.name ? -1 : 1)) {
+    let entries
+    try {
+      entries = readdirSync(folder, { withFileTypes: true })
+    } catch {
+      // A folder that is missing or closed to this user holds nothing to read. Codex makes its second folder only when it first archives a session.
+      return
+    }
+    for (const entry of entries.sort((left, right) => left.name < right.name ? -1 : 1)) {
       if (entry.isDirectory() && depth < maximumDepth) walk(join(folder, entry.name), depth + 1)
       else if (entry.isFile() && /^rollout-.+\.jsonl(?:\.zst)?$/.test(entry.name)) found.push(join(folder, entry.name))
     }
@@ -444,24 +452,36 @@ export function backfillSessions(
         }
         return current
       }
-      for (const main of files.filter(file => origin(file) === file)) {
+      // Each file is placed with its session once, so a store of many files is read through once.
+      const agentsOf = new Map<CodexFile, CodexFile[]>()
+      for (const file of files) {
+        const main = origin(file)
+        if (main === file) agentsOf.set(main, agentsOf.get(main) ?? [])
+        else agentsOf.set(main, [...agentsOf.get(main) ?? [], file])
+      }
+      for (const [main, agents] of agentsOf) {
         if (!main.directory || !belongs(main.directory)) {
           summary.otherProjects++
           continue
         }
-        // A spawned agent's file is kept with the session that spawned it, as the hooks keep it.
-        const agents = files.filter(file => file !== main && origin(file) === main).slice(0, 256)
-        requests.push(() => ({
-          sessionId: 'codex:' + main.id, host, transcriptPath: readable(main.path), agentTranscriptPaths: agents.map(agent => readable(agent.path)),
-        }))
+        // A spawned agent's file is kept with the session that spawned it, as the hooks keep it. One request carries
+        // a bounded number of files, so a session with more agents than that is preserved over several requests.
+        for (let start = 0; start === 0 || start < agents.length; start += agentsPerRequest) {
+          const batch = agents.slice(start, start + agentsPerRequest)
+          requests.push(() => ({
+            sessionId: 'codex:' + main.id, host, transcriptPath: readable(main.path), agentTranscriptPaths: batch.map(agent => readable(agent.path)),
+          }))
+        }
       }
     }
+    const counted = new Set<string>()
     for (const pending of requests) {
       const request = preserveRequest.safeParse(typeof pending === 'function' ? pending() : pending)
       if (!request.success) continue
       const result = preserveSession(database, dataDirectory, archiveId, request.data, { verify: true })
       if (result.paused) return { ...summary, paused: true }
-      summary.sessions++
+      if (!counted.has(request.data.sessionId)) summary.sessions++
+      counted.add(request.data.sessionId)
       summary.files += result.files
       summary.bytes += result.bytes
       if (scratch) for (const name of readdirSync(scratch)) rmSync(join(scratch, name), { force: true })

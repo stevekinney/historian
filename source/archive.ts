@@ -405,8 +405,11 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
     },
     /** Preserves the sessions in a host transcript folder the owner names. */
     backfill(directory: string | string[] | undefined, host: 'claude' | 'codex' = 'claude') {
-      const directories = [directory ?? []].flat()
-      if (!directories.length) throw new ArchiveError('historian_transcript_directory_required')
+      const named = [directory ?? []].flat()
+      if (!named.length) throw new ArchiveError('historian_transcript_directory_required')
+      // One of several folders may not exist yet, such as the folder Codex makes when it first archives a session.
+      const directories = named.filter(folder => existsSync(folder))
+      if (!directories.length) throw new ArchiveError('historian_transcript_directory_missing')
       const preserved = backfillSessions(database, dataDirectory, identity.archiveId, directories.map(folder => realpathSync(folder)), host, projectDirectories(database, identity))
       return { ...preserved, indexed: indexSessions(database, dataDirectory, identity.archiveId) }
     },

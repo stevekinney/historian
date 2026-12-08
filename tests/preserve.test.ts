@@ -224,7 +224,10 @@ test('a Codex backfill keeps only this project\'s sessions, under the IDs the ho
     const archived = join(host, 'archived_sessions')
     mkdirSync(archived)
     writeFileSync(join(archived, 'rollout-2026-11-28T10-07-00-01a2-moved.jsonl'), meta('01a2-moved', projectRoot, spawnedBy('01a2-main')))
-    const stores = [join(host, 'sessions'), archived]
+    // A folder that does not exist yet is read as empty.
+    const stores = [join(host, 'sessions'), archived, join(host, 'not-made-yet')]
+    const expanded = () => readdirSync(tmpdir()).filter(name => name.startsWith('historian-backfill-'))
+    const before = expanded()
     const summary = archive.backfill(stores, 'codex')
     expect(summary).toMatchObject({ sessions: 3, files: 6, otherProjects: 2, unreadable: 1, paused: false })
     using database = openArchiveDatabase(data, identity.archiveId)
@@ -242,7 +245,8 @@ test('a Codex backfill keeps only this project\'s sessions, under the IDs the ho
     expect(preservedFile(database, data, identity.archiveId, 'codex:01a2-packed', 'transcript.jsonl')?.toString()).toBe(meta('01a2-packed', projectRoot))
     // A second run copies nothing, and leaves nothing expanded behind.
     expect(archive.backfill(stores, 'codex')).toMatchObject({ sessions: 3, bytes: 0 })
-    expect(readdirSync(tmpdir()).filter(name => name.startsWith('historian-backfill-'))).toEqual([])
+    expect(expanded()).toEqual(before)
+    expect(() => archive.backfill(join(host, 'not-made-yet'), 'codex')).toThrow('historian_transcript_directory_missing')
     // The session's hook captures and its backfilled transcript are one session.
     database.run("INSERT INTO observations (id, session_id, tool_use_id, request_hash, recorded_at, result) VALUES ('hook-1', 'codex:01a2-main', 't', 'h', 5, ?)", [JSON.stringify({ source: 'capture' })])
     expect(archive.sessions().map(session => [session.session, session.state, session.captured]).sort()).toEqual([
@@ -400,4 +404,19 @@ test('a Codex backfill reads an agent\'s parent from either place Codex has writ
   using archive = opened(data, identity)
   expect(archive.backfill(store, 'codex')).toMatchObject({ sessions: 1, files: 2 })
   expect(archive.sessions().map(session => session.session)).toEqual(['codex:top'])
+})
+
+test('a Codex session with more agents than one request carries keeps every one', () => {
+  const { projectRoot, data, host, identity } = fixture()
+  const store = join(host, 'many')
+  mkdirSync(store)
+  const meta = (id: string, parent?: string) => JSON.stringify({ type: 'session_meta', payload: { id, cwd: projectRoot, ...(parent ? { parent_thread_id: parent } : {}) } }) + '\n'
+  writeFileSync(join(store, 'rollout-2026-11-28T10-00-00-lead.jsonl'), meta('lead'))
+  for (let index = 0; index < 300; index++) {
+    const id = 'agent-' + String(index).padStart(3, '0')
+    writeFileSync(join(store, 'rollout-2026-11-28T10-01-00-' + id + '.jsonl'), meta(id, 'lead'))
+  }
+  using archive = opened(data, identity)
+  expect(archive.backfill(store, 'codex')).toMatchObject({ sessions: 1, files: 301 })
+  expect(archive.sessions()).toMatchObject([{ session: 'codex:lead', state: 'complete', files: 301, transcripts: 301 }])
 })
