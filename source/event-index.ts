@@ -25,44 +25,50 @@ const ready = new WeakSet<Database>()
 /** Installs the derived index. Every row can be rebuilt from the preserved transcripts. */
 export function initializeEventIndex(database: Database) {
   if (ready.has(database)) return
-  // The index is derived, so one built by an earlier layout is dropped and read again from the preserved files.
-  const columns = database.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('events')`).all().map(column => column.name)
-  const searchable = database.query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE name = 'events_text'`).get()
-  const carriesState = database.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('indexed_files') WHERE name = 'state'`).get()
-  if (columns.length && (!columns.includes('repository') || !searchable || !carriesState)) {
-    database.exec('DROP TABLE IF EXISTS events_text; DROP TABLE IF EXISTS events; DROP TABLE IF EXISTS indexed_files;')
+  // Sessions that start together open one archive at once. The layout check and the tables it leads to are one
+  // step, so no process drops a table another is half way through creating.
+  const install = () => {
+    // The index is derived, so one built by an earlier layout is dropped and read again from the preserved files.
+    const columns = database.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('events')`).all().map(column => column.name)
+    const searchable = database.query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE name = 'events_text'`).get()
+    const carriesState = database.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('indexed_files') WHERE name = 'state'`).get()
+    if (columns.length && (!columns.includes('repository') || !searchable || !carriesState)) {
+      database.exec('DROP TABLE IF EXISTS events_text; DROP TABLE IF EXISTS events; DROP TABLE IF EXISTS indexed_files;')
+    }
+    initializePreservation(database)
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS events (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, source_file TEXT NOT NULL, source_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL, occurred_at INTEGER NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL,
+        agent_id TEXT, tool TEXT, outcome TEXT, directory TEXT, branch TEXT, commit_id TEXT, parent_id TEXT,
+        title TEXT NOT NULL, body TEXT NOT NULL, detail TEXT, repository TEXT
+      );
+      CREATE INDEX IF NOT EXISTS events_time ON events (occurred_at, session_id, sequence);
+      CREATE INDEX IF NOT EXISTS events_session ON events (session_id, source_file, sequence);
+      CREATE INDEX IF NOT EXISTS events_kind ON events (kind, outcome);
+      CREATE INDEX IF NOT EXISTS events_source ON events (source_id);
+      CREATE VIRTUAL TABLE IF NOT EXISTS events_text USING fts5(title, body, content='events', content_rowid='rowid', tokenize='unicode61');
+      CREATE TRIGGER IF NOT EXISTS events_text_insert AFTER INSERT ON events BEGIN
+        INSERT INTO events_text (rowid, title, body) VALUES (new.rowid, new.title, new.body);
+      END;
+      CREATE TRIGGER IF NOT EXISTS events_text_delete AFTER DELETE ON events BEGIN
+        INSERT INTO events_text (events_text, rowid, title, body) VALUES ('delete', old.rowid, old.title, old.body);
+      END;
+      CREATE TRIGGER IF NOT EXISTS events_text_update AFTER UPDATE OF title, body ON events BEGIN
+        INSERT INTO events_text (events_text, rowid, title, body) VALUES ('delete', old.rowid, old.title, old.body);
+        INSERT INTO events_text (rowid, title, body) VALUES (new.rowid, new.title, new.body);
+      END;
+      -- Which repository a directory belonged to when it was first indexed. Kept across rebuilds, because a worktree may be gone later.
+      CREATE TABLE IF NOT EXISTS event_directories (directory TEXT PRIMARY KEY, repository TEXT);
+      CREATE TABLE IF NOT EXISTS indexed_files (
+        session_id TEXT NOT NULL, relative_path TEXT NOT NULL, indexed_bytes INTEGER NOT NULL, lines INTEGER NOT NULL,
+        state TEXT,
+        PRIMARY KEY (session_id, relative_path)
+      );
+    `)
   }
-  initializePreservation(database)
-  database.exec(`
-    CREATE TABLE IF NOT EXISTS events (
-      id TEXT PRIMARY KEY, session_id TEXT NOT NULL, source_file TEXT NOT NULL, source_id TEXT NOT NULL,
-      sequence INTEGER NOT NULL, occurred_at INTEGER NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL,
-      agent_id TEXT, tool TEXT, outcome TEXT, directory TEXT, branch TEXT, commit_id TEXT, parent_id TEXT,
-      title TEXT NOT NULL, body TEXT NOT NULL, detail TEXT, repository TEXT
-    );
-    CREATE INDEX IF NOT EXISTS events_time ON events (occurred_at, session_id, sequence);
-    CREATE INDEX IF NOT EXISTS events_session ON events (session_id, source_file, sequence);
-    CREATE INDEX IF NOT EXISTS events_kind ON events (kind, outcome);
-    CREATE INDEX IF NOT EXISTS events_source ON events (source_id);
-    CREATE VIRTUAL TABLE IF NOT EXISTS events_text USING fts5(title, body, content='events', content_rowid='rowid', tokenize='unicode61');
-    CREATE TRIGGER IF NOT EXISTS events_text_insert AFTER INSERT ON events BEGIN
-      INSERT INTO events_text (rowid, title, body) VALUES (new.rowid, new.title, new.body);
-    END;
-    CREATE TRIGGER IF NOT EXISTS events_text_delete AFTER DELETE ON events BEGIN
-      INSERT INTO events_text (events_text, rowid, title, body) VALUES ('delete', old.rowid, old.title, old.body);
-    END;
-    CREATE TRIGGER IF NOT EXISTS events_text_update AFTER UPDATE OF title, body ON events BEGIN
-      INSERT INTO events_text (events_text, rowid, title, body) VALUES ('delete', old.rowid, old.title, old.body);
-      INSERT INTO events_text (rowid, title, body) VALUES (new.rowid, new.title, new.body);
-    END;
-    -- Which repository a directory belonged to when it was first indexed. Kept across rebuilds, because a worktree may be gone later.
-    CREATE TABLE IF NOT EXISTS event_directories (directory TEXT PRIMARY KEY, repository TEXT);
-    CREATE TABLE IF NOT EXISTS indexed_files (
-      session_id TEXT NOT NULL, relative_path TEXT NOT NULL, indexed_bytes INTEGER NOT NULL, lines INTEGER NOT NULL,
-      state TEXT,
-      PRIMARY KEY (session_id, relative_path)
-    );
-  `)
+  if (database.inTransaction) install()
+  else database.transaction(install)
   ready.add(database)
 }
 
