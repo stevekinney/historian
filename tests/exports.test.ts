@@ -50,13 +50,17 @@ test('episode lookup and exports join cross-session decisions only through inclu
   const archive = openArchive(join(projectRoot, 'archive'), resolveProject(projectRoot))
   const accepted = z.object({ state: z.literal('done'), claims: z.tuple([z.string()]) })
   try {
+    // Each decision gets its own moment: two recorded in one millisecond are ordered by their random IDs.
+    let moment = Date.now()
     function decide(sessionId: string, text: string, key: string, shared?: { evidenceId: string; quote: string }) {
+      const now = moment += 10
       const binding = archive.bind({ projectRoot, sessionId, toolUseId: key, operation: 'record_note' })
-      const record = archive.record('record_note', binding, text, { metadata: { evidenceIds: shared ? [shared.evidenceId] : [] } })
+      const record = archive.record('record_note', binding, text, { now, metadata: { evidenceIds: shared ? [shared.evidenceId] : [] } })
       const citation = { evidenceId: record.id, quote: text }
       const decided = accepted.parse(archive.decide(
         archive.bind({ projectRoot, sessionId, toolUseId: key + ':decide', operation: 'record_decisions' }),
         { claims: [{ key, topic: 'Storage', statement: text, status: 'adopted', attribution: 'model', confidence: 'explicit', evidence: shared ? [citation, shared] : [citation], rationale: null }], relationships: [] },
+        now + 1,
       ))
       return { citation, claimId: decided.claims[0] }
     }
