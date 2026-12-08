@@ -87,7 +87,10 @@ test('stdio writes scoped notes and retains amendments and linked images', () =>
     const external = foreign.record('record_note', binding('record_note', true), 'Foreign record')
     expect((await call('record_note', { text: 'Foreign citation', evidenceIds: [external.id] })).structuredContent)
       .toEqual({ code: 'historian_reference_unavailable' })
+    // A binding the host issued for another project reads that project and nothing of this one.
     expect((await call('get_history', { id: first.id }, binding('get_history', true))).structuredContent)
+      .toEqual({ code: 'historian_reference_unavailable' })
+    expect((await call('get_history', { id: first.id }, randomUUID())).structuredContent)
       .toEqual({ code: 'historian_context_unavailable' })
 
     const correction = receipt.parse((await call('record_note', {
@@ -118,6 +121,26 @@ test('stdio writes scoped notes and retains amendments and linked images', () =>
     expect((await call('get_history', { id: correction.id })).structuredContent).toMatchObject({
       evidence: [{ id: first.id, text: request.text }],
     })
+  }))
+
+test('a note bound to the project a session moved into is recorded there, by a server launched in the first project', () =>
+  withStdio(async ({ project, archive, foreign, call, binding }) => {
+    const foreignProject = join(project, '..', 'foreign')
+    const receipt = z.object({ id: z.uuid(), projectRoot: z.string() })
+    // The host issues the binding for the project the session is in now. The server still runs where the session began.
+    const moved = receipt.parse((await call('record_note', { text: 'Recorded after the move.' }, binding('record_note', true))).structuredContent)
+    expect(moved.projectRoot).toBe(foreignProject)
+    expect(foreign.history().map(row => row.receipt.id)).toContain(moved.id)
+    expect(archive.history().map(row => row.receipt.id)).not.toContain(moved.id)
+    // A binding is spent once, wherever it was issued, and a search through one finds only its own project.
+    const spent = binding('record_note', true)
+    await call('record_note', { text: 'Second note after the move.' }, spent)
+    expect((await call('record_note', { text: 'Reused binding.' }, spent)).structuredContent).toEqual({ code: 'historian_context_unavailable' })
+    archive.record('record_note', binding('record_note'), 'Recorded before the move.')
+    expect((await call('search_history', { query: 'recorded' }, binding('search_history', true))).structuredContent)
+      .toMatchObject({ matches: [{ id: moved.id }], nextOffset: null })
+    expect((await call('search_history', { query: 'before' }, binding('search_history', true))).structuredContent)
+      .toMatchObject({ matches: [] })
   }))
 
 test('an open Claude MCP connection retains evidence and accepts Codex writes after git init', () =>
@@ -220,7 +243,7 @@ test('stdio paginates search and reopens frozen exports and cited episodes', () 
     expect((await call('get_history', { id: correction.id, ...scoped })).structuredContent)
       .toEqual({ code: 'historian_reference_unavailable' })
     expect((await call('get_history', { id: episodeId }, binding('get_history', true))).structuredContent)
-      .toEqual({ code: 'historian_context_unavailable' })
+      .toEqual({ code: 'historian_reference_unavailable' })
   }))
 
 test('stdio searches the full record and reads one event, scoped to the project and redacted', () =>
@@ -242,7 +265,8 @@ test('stdio searches the full record and reads one event, scoped to the project 
     const event = (await call('get_event', { id: sessionId + ':toolu_deploy' })).structuredContent
     expect(event).toMatchObject({ body: 'wrangler deploy --var TOKEN=[redacted]', output: 'Error: Exit code 1' })
     expect((await call('get_event', { id: 'missing' })).isError).toBe(true)
-    expect((await call('search_events', { query: 'wrangler' }, binding('search_events', true))).isError).toBe(true)
+    // A binding issued for another project searches that project, which holds none of this one's events.
+    expect((await call('search_events', { query: 'wrangler' }, binding('search_events', true))).structuredContent).toMatchObject({ matches: [] })
   }))
 
 test('a local owner correction takes precedence over a later model amendment and stays in the portable history', () => {
@@ -402,7 +426,7 @@ test('saved process reviews retain scoped evidence, experiments and dated outcom
       experiments: [{ id: experimentId, outcomes: [] }],
     })
     expect((await call('list_process_experiments', {}, binding('list_process_experiments', true))).structuredContent)
-      .toEqual({ code: 'historian_context_unavailable' })
+      .toMatchObject({ experiments: [] })
     const assessment = { experimentId, result: 'missed', recommendation: 'change', reason: 'One plan reopened.', outcomeIds: [outcome.id, later.id] }
     const followUp = { scope: review.scope, findings: [], assessments: [assessment] }
     expect((await call('record_process_review', { ...followUp, assessments: [{ ...assessment, outcomeIds: [randomUUID()] }] })).structuredContent)
