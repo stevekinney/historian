@@ -1,13 +1,19 @@
 import { expect, test } from 'bun:test'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { zstdCompressSync } from 'node:zlib'
 import { openArchive } from '../source/archive'
 import { openArchiveDatabase } from '../source/archive-storage'
 import { resolveProject } from '../source/project-identity'
 import { backfillSessions, preserveSession, preservedFile, preservationStatus } from '../source/preserve'
 
 const sessionId = '0f6f3c1e-2b7a-4a55-9d0e-6f6f3c1e2b7a'
+
+function opened(data: string, identity: ReturnType<typeof resolveProject>) {
+  const archive = openArchive(data, identity)
+  return { ...archive, [Symbol.dispose]: archive.close }
+}
 
 /** Lays out a host session as Claude Code does: a main file beside a folder of the same name. */
 function fixture() {
@@ -190,4 +196,125 @@ test('a standalone Codex hook preserves the session file and a child agent file 
   using database = openArchiveDatabase(data, identity.archiveId)
   expect(preservedFile(database, data, identity.archiveId, 'codex:codex-session', 'transcript.jsonl')).toEqual(readFileSync(rollout))
   expect(preservedFile(database, data, identity.archiveId, 'codex:codex-session', 'agents/rollout-child.jsonl')).toEqual(readFileSync(child))
+})
+
+test('a Codex backfill keeps only this project\'s sessions, under the IDs the hooks record, from a dated and compressed store', () => {
+  const { projectRoot, data, host } = fixture()
+  const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), 'historian-other-project-')))
+  const day = join(host, 'sessions', '2026', '11', '28')
+  mkdirSync(day, { recursive: true })
+  const meta = (id: string, cwd: string, source: unknown = 'cli') =>
+    JSON.stringify({ type: 'session_meta', payload: { id, cwd, source } }) + '\n' + JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'From ' + id } }) + '\n'
+  const spawnedBy = (parent: string) => ({ subagent: { thread_spawn: { parent_thread_id: parent } } })
+  const main = join(day, 'rollout-2026-11-28T10-00-00-01a2-main.jsonl')
+  const child = join(day, 'rollout-2026-11-28T10-05-00-01a2-child.jsonl')
+  const grandchild = join(day, 'rollout-2026-11-28T10-06-00-01a2-grandchild.jsonl')
+  writeFileSync(main, meta('01a2-main', projectRoot))
+  writeFileSync(child, meta('01a2-child', projectRoot, spawnedBy('01a2-main')))
+  writeFileSync(grandchild, meta('01a2-grandchild', projectRoot, spawnedBy('01a2-child')))
+  writeFileSync(join(day, 'rollout-2026-11-28T11-00-00-01a2-packed.jsonl.zst'), zstdCompressSync(meta('01a2-packed', projectRoot)))
+  writeFileSync(join(day, 'rollout-2026-11-28T12-00-00-01a2-other.jsonl'), meta('01a2-other', elsewhere))
+  writeFileSync(join(day, 'rollout-2026-11-28T12-30-00-01a2-gone.jsonl'), meta('01a2-gone', join(elsewhere, 'removed')))
+  writeFileSync(join(day, 'rollout-2026-11-28T13-00-00-01a2-orphan.jsonl'), meta('01a2-orphan', projectRoot, spawnedBy('01a2-absent')))
+  writeFileSync(join(day, 'rollout-2026-11-28T14-00-00-01a2-torn.jsonl'), 'not json\n')
+  try {
+    const identity = resolveProject(projectRoot, data)
+    using archive = opened(data, identity)
+    // Codex moves finished sessions to a second folder, so an agent's file and its session can sit apart.
+    const archived = join(host, 'archived_sessions')
+    mkdirSync(archived)
+    writeFileSync(join(archived, 'rollout-2026-11-28T10-07-00-01a2-moved.jsonl'), meta('01a2-moved', projectRoot, spawnedBy('01a2-main')))
+    const stores = [join(host, 'sessions'), archived]
+    const summary = archive.backfill(stores, 'codex')
+    expect(summary).toMatchObject({ sessions: 3, files: 6, otherProjects: 2, unreadable: 1, paused: false })
+    using database = openArchiveDatabase(data, identity.archiveId)
+    expect(database.query<{ session: string; path: string }, []>('SELECT session_id AS session, relative_path AS path FROM preserved_files ORDER BY 1, 2').all()).toEqual([
+      { session: 'codex:01a2-main', path: 'agents/rollout-2026-11-28T10-05-00-01a2-child.jsonl' },
+      { session: 'codex:01a2-main', path: 'agents/rollout-2026-11-28T10-06-00-01a2-grandchild.jsonl' },
+      { session: 'codex:01a2-main', path: 'agents/rollout-2026-11-28T10-07-00-01a2-moved.jsonl' },
+      { session: 'codex:01a2-main', path: 'transcript.jsonl' },
+      // An agent whose session is in neither folder is kept as a session of its own.
+      { session: 'codex:01a2-orphan', path: 'transcript.jsonl' },
+      { session: 'codex:01a2-packed', path: 'transcript.jsonl' },
+    ])
+    expect(preservedFile(database, data, identity.archiveId, 'codex:01a2-main', 'transcript.jsonl')).toEqual(readFileSync(main))
+    // The compressed file is stored as the session file it holds.
+    expect(preservedFile(database, data, identity.archiveId, 'codex:01a2-packed', 'transcript.jsonl')?.toString()).toBe(meta('01a2-packed', projectRoot))
+    // A second run copies nothing, and leaves nothing expanded behind.
+    expect(archive.backfill(stores, 'codex')).toMatchObject({ sessions: 3, bytes: 0 })
+    expect(readdirSync(tmpdir()).filter(name => name.startsWith('historian-backfill-'))).toEqual([])
+    // The session's hook captures and its backfilled transcript are one session.
+    database.run("INSERT INTO observations (id, session_id, tool_use_id, request_hash, recorded_at, result) VALUES ('hook-1', 'codex:01a2-main', 't', 'h', 5, ?)", [JSON.stringify({ source: 'capture' })])
+    expect(archive.sessions().map(session => [session.session, session.state, session.captured]).sort()).toEqual([
+      ['codex:01a2-main', 'complete', 1], ['codex:01a2-orphan', 'complete', 0], ['codex:01a2-packed', 'complete', 0],
+    ])
+  } finally {
+    rmSync(elsewhere, { recursive: true, force: true })
+  }
+})
+
+test('a Claude backfill joins a session the standalone hooks already recorded', () => {
+  const { projectRoot, data, host } = fixture()
+  const identity = resolveProject(projectRoot, data)
+  using archive = opened(data, identity)
+  using database = openArchiveDatabase(data, identity.archiveId)
+  database.run("INSERT INTO observations (id, session_id, tool_use_id, request_hash, recorded_at, result) VALUES ('hook-1', ?, 't', 'h', 5, ?)", ['classic:' + sessionId, JSON.stringify({ source: 'capture' })])
+  writeFileSync(join(host, 'never-captured.jsonl'), '{"type":"user","uuid":"n1"}\n')
+  archive.backfill(host)
+  expect(archive.sessions().map(session => [session.session, session.state, session.captured]).sort()).toEqual([
+    ['classic:' + sessionId, 'complete', 1], ['never-captured', 'complete', 0],
+  ])
+})
+
+test('a Codex backfill follows the repository to its worktrees and subdirectories, and stops at another repository', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'historian-codex-git-')))
+  const git = (directory: string, ...args: string[]) => {
+    const result = Bun.spawnSync(['git', '-C', directory, '-c', 'user.name=Historian', '-c', 'user.email=historian@example.invalid', ...args], {
+      env: { ...process.env, GIT_CONFIG_COUNT: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }, stdout: 'pipe', stderr: 'pipe',
+    })
+    if (result.exitCode !== 0) throw new Error(result.stderr.toString())
+  }
+  const project = join(root, 'project')
+  const worktree = join(root, 'linked')
+  const nested = join(project, 'vendor', 'other')
+  const stranger = join(root, 'stranger')
+  for (const repository of [project, nested, stranger]) {
+    mkdirSync(repository, { recursive: true })
+    git(repository, 'init', '--initial-branch=trunk')
+    git(repository, 'commit', '--allow-empty', '-m', 'Fixture')
+  }
+  mkdirSync(join(project, 'packages', 'app'), { recursive: true })
+  git(project, 'worktree', 'add', worktree, '-b', 'side')
+  const store = join(root, 'sessions')
+  mkdirSync(store)
+  const session = (id: string, cwd: string, body = '') =>
+    writeFileSync(join(store, 'rollout-2026-11-28T10-00-00-' + id + (body ? '-copy' : '') + '.jsonl'), JSON.stringify({ type: 'session_meta', payload: { id, cwd } }) + '\n' + body)
+  session('at-root', project)
+  session('in-subdirectory', join(project, 'packages', 'app'))
+  session('in-worktree', worktree)
+  session('in-nested-repository', nested)
+  session('in-stranger', stranger)
+  // One session in two files: the longer file is the whole session.
+  session('at-root', project, '{"type":"event_msg","payload":{"type":"user_message","message":"The longer copy."}}\n')
+  const data = join(root, 'archive')
+  const redirected = process.env.GIT_DIR
+  // A Git variable in the environment must not point the check at another repository.
+  process.env.GIT_DIR = join(stranger, '.git')
+  try {
+    let identity
+    {
+      delete process.env.GIT_DIR
+      identity = resolveProject(project, data)
+      process.env.GIT_DIR = join(stranger, '.git')
+    }
+    using archive = opened(data, identity)
+    expect(archive.backfill(store, 'codex')).toMatchObject({ sessions: 3, otherProjects: 2, unreadable: 0 })
+    expect(archive.sessions().map(entry => entry.session).sort()).toEqual(['codex:at-root', 'codex:in-subdirectory', 'codex:in-worktree'])
+    using database = openArchiveDatabase(data, identity.archiveId)
+    expect(preservedFile(database, data, identity.archiveId, 'codex:at-root', 'transcript.jsonl')?.toString()).toContain('The longer copy.')
+  } finally {
+    if (redirected === undefined) delete process.env.GIT_DIR
+    else process.env.GIT_DIR = redirected
+    rmSync(root, { recursive: true, force: true })
+  }
 })

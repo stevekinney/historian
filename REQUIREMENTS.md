@@ -80,6 +80,7 @@ The audit compared the Readyset archive (4,625 records over four days) and the L
 | F21 | Two archives exist for one project path, and the newer does not contain the older. | Status names every other archive recorded for the same project path, and a documented command reads history across them. |
 | F22 | Installs used a retired plugin ID, and nothing had been recorded for four days. | A release is installed under `historian@stevekinney` in each opted-in project, and a live session there appears in status with a preserved transcript. This step changes the owner's settings and waits for their confirmation. |
 | F23 | Pause, purge, and exclusions covered only database rows. | R05 and R17. |
+| F24 | A Codex backfill read one folder of a store nested by date, took every project's sessions in it, named sessions after their files where the hooks use the bare ID, and could not read compressed files. | A Codex backfill of a dated store with a compressed file, a child agent, and another project's session keeps only this project's sessions under `codex:<id>`, and a session's captures and transcript show as one session. |
 
 ## Process retrospectives
 

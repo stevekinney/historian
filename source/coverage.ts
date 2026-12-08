@@ -1,8 +1,9 @@
-import { existsSync, readdirSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, readdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { archiveFilename, Database } from './archive-storage.ts'
 import { initializeEventIndex } from './event-index.ts'
-import type { ProjectIdentity } from './project-identity.ts'
+import { gitEnvironment, type ProjectIdentity } from './project-identity.ts'
 
 /**
  * Where one session's record stands:
@@ -87,7 +88,7 @@ const roots = `SELECT json_extract(result, '$.projectRoot') AS root FROM observa
   UNION SELECT json_extract(result, '$.worktreeRoot') FROM observations`
 
 /** Every root this archive has recorded, with the one it was opened from. */
-function recordedRoots(database: Database, identity: ProjectIdentity) {
+export function recordedRoots(database: Database, identity: ProjectIdentity) {
   const recorded = database.query<{ root: string | null }, []>(roots).all().map(row => row.root)
   return new Set([identity.projectRoot, identity.worktreeRoot, ...recorded].filter((root): root is string => Boolean(root)))
 }
@@ -170,4 +171,39 @@ export function relatedRecords(database: Database, dataDirectory: string, identi
     }
   }
   return { archives, records: records.sort((left, right) => left.recordedAt - right.recordedAt) }
+}
+
+/**
+ * Says whether a directory a session ran in is part of this archive's project: one of the paths it has recorded,
+ * a worktree its repository lists now, or a directory inside one of those and inside no other repository.
+ * A directory that no longer exists and was never recorded is not claimed.
+ */
+export function projectDirectories(database: Database, identity: ProjectIdentity) {
+  const env = gitEnvironment()
+  const git = (directory: string, ...args: string[]) => {
+    const result = spawnSync('git', ['--no-optional-locks', '-C', directory, ...args], { env, encoding: 'utf8', timeout: 2000 })
+    return result.status === 0 ? result.stdout : ''
+  }
+  const real = (path: string) => {
+    try {
+      return realpathSync(path)
+    } catch {
+      return path
+    }
+  }
+  const known = new Set([...recordedRoots(database, identity)].map(real))
+  for (const line of git(identity.worktreeRoot, 'worktree', 'list', '--porcelain').split('\n')) {
+    if (line.startsWith('worktree ')) known.add(real(line.slice('worktree '.length)))
+  }
+  const answers = new Map<string, boolean>()
+  return (directory: string) => {
+    if (!answers.has(directory)) {
+      const path = real(directory)
+      const top = known.has(path) || !existsSync(path) ? '' : git(path, 'rev-parse', '--show-toplevel').trim()
+      // Outside any repository, a directory belongs only when it sits under a recorded path of a project that is not one either.
+      const inside = identity.kind === 'directory' && existsSync(path) && !top && [...known].some(root => path.startsWith(root + '/'))
+      answers.set(directory, known.has(path) || (top !== '' && known.has(real(top))) || inside)
+    }
+    return answers.get(directory) ?? false
+  }
 }

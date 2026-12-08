@@ -129,11 +129,19 @@ For Claude Code Mods, status also lists up to 30 recent losses with the session,
 
 Historian keeps a complete copy of each recorded session's host transcript under `transcripts/` in the project archive, including subagent transcripts, stored tool results, and workflow files. It stores new bytes when a session starts, about once a minute while turns complete, and when the session ends. A session that ends before its last bytes are stored catches up when the next session starts in that project. The Codex and classic Claude Code hooks preserve the file their hook input names. `manage status` reports the preserved sessions, files, and bytes, and how many files are still incomplete.
 
-To import sessions that ran before Historian was installed, name the host's transcript folder for the project. Add `codex` for a folder of Codex session files.
+To import sessions that ran before Historian was installed, name the host's transcript folder for the project. Claude Code keeps one folder for each project.
 
 ```sh
 <path-to-historian-executable> manage backfill <transcript-directory>
 ```
+
+Codex keeps every project's sessions together, nested by date, and moves finished ones to a second folder. Name both folders and add `codex`. Historian reads the first line of each session file for the directory it ran in and keeps only sessions that ran in this project: a path the archive has recorded, a worktree the repository lists now, or a directory inside one of those. It reports how many sessions it left alone as `otherProjects`. It reads compressed session files, keeps an agent's file with the session that spawned it, and keeps an agent whose session is in neither folder as a session of its own.
+
+```sh
+<path-to-historian-executable> manage backfill ~/.codex/sessions ~/.codex/archived_sessions codex
+```
+
+A backfilled session takes the ID its hooks recorded it under, so `manage sessions` shows its transcript and its captures as one session. A Codex session that ran in a worktree which no longer exists and was never recorded is not imported.
 
 Historian reads the preserved transcripts into an event index: one event for each prompt, reply, command, edit, commit, pull request, question and answer, subagent, and failure, with the directory and branch where it happened. The index updates whenever new bytes are stored. `manage index rebuild` discards it and reads every preserved transcript again, and `manage status` reports the indexed events and failures.
 
