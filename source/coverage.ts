@@ -7,8 +7,8 @@ import { gitEnvironment, type ProjectIdentity } from './project-identity.ts'
 
 /**
  * Where one session's record stands:
- * - `complete`: every transcript file is copied and read into the event index;
- * - `copying`: a file's copy has not reached the end of its source;
+ * - `complete`: every file is copied, and every transcript file is read into the event index;
+ * - `copying`: the copy of some file, a transcript or a stored tool result or workflow file, has not reached the end of its source;
  * - `awaiting-index`: copied bytes the index has not read yet, which includes a line the host is still writing;
  * - `no-transcript`: hooks captured the session, and the archive holds no transcript for it.
  */
@@ -120,24 +120,26 @@ function siblingIds(dataDirectory: string, own: string) {
  */
 export function relatedArchives(database: Database, dataDirectory: string, identity: ProjectIdentity): RelatedArchive[] {
   const known = recordedRoots(database, identity)
-  const held = database.query<{ held: number }, [string]>('SELECT count(*) AS held FROM observations WHERE id = ?')
+  // This archive's record IDs, read once and only when another archive turns out to be related.
+  let own: Set<string> | undefined
+  const held = (id: string) => (own ??= new Set(database.query<{ id: string }, []>('SELECT id FROM observations').all().map(row => row.id))).has(id)
   const related: RelatedArchive[] = []
   for (const archiveId of siblingIds(dataDirectory, identity.archiveId)) {
     try {
       const sibling = readSibling(dataDirectory, archiveId, other => {
         if (!other.query<{ root: string | null }, []>(roots).all().some(row => row.root !== null && known.has(row.root))) return undefined
-        const ids = other.query<{ id: string; recorded_at: number }, []>('SELECT id, recorded_at FROM observations').all()
         return {
           schema: other.query<{ user_version: number }, []>('PRAGMA user_version').get()?.user_version,
-          observations: ids.length,
-          firstWrite: ids.length ? Math.min(...ids.map(row => row.recorded_at)) : null,
-          lastWrite: ids.length ? Math.max(...ids.map(row => row.recorded_at)) : null,
-          ids: ids.map(row => row.id),
+          ...other.query<{ observations: number; firstWrite: number | null; lastWrite: number | null }, []>(
+            'SELECT count(*) AS observations, min(recorded_at) AS firstWrite, max(recorded_at) AS lastWrite FROM observations').get(),
+          ids: other.query<{ id: string }, []>('SELECT id FROM observations').all().map(row => row.id),
         }
       })
       if (!sibling) continue
       const { ids, ...summary } = sibling
-      related.push({ archiveId, ...summary, missingHere: ids.filter(id => !held.get(id)?.held).length })
+      let missingHere = 0
+      for (const id of ids) if (!held(id)) missingHere++
+      related.push({ archiveId, ...summary, missingHere })
     } catch {
       // Unreadable is reported, because an archive nobody can open may still be this project's history.
       related.push({ archiveId, unreadable: true })
@@ -150,8 +152,7 @@ export type RelatedRecord = { archiveId: string; id: string; recordedAt: number;
 
 /** Reads the records of every related archive that this archive does not already hold, oldest first. */
 export function relatedRecords(database: Database, dataDirectory: string, identity: ProjectIdentity) {
-  const held = database.query<{ held: number }, [string]>('SELECT count(*) AS held FROM observations WHERE id = ?')
-  const seen = new Set<string>()
+  const seen = new Set(database.query<{ id: string }, []>('SELECT id FROM observations').all().map(row => row.id))
   const records: RelatedRecord[] = []
   const archives = relatedArchives(database, dataDirectory, identity)
   for (const archive of archives) {
@@ -162,7 +163,7 @@ export function relatedRecords(database: Database, dataDirectory: string, identi
       ).all())
       for (const row of rows) {
         // Two archives can hold the same record, when one began as a copy of the other.
-        if (seen.has(row.id) || held.get(row.id)?.held) continue
+        if (seen.has(row.id)) continue
         seen.add(row.id)
         records.push({ archiveId: archive.archiveId, ...row })
       }

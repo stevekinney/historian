@@ -408,3 +408,23 @@ test('names other archives recorded for the same project path and reads history 
   expect(after.query<{ user_version: number }, []>('PRAGMA user_version').get()?.user_version).toBe(1)
   expect(after.query<{ tables: number }, []>("SELECT count(*) AS tables FROM sqlite_master WHERE name IN ('capture_losses', 'preserved_files')").get()?.tables).toBe(0)
 })
+
+test('summarises a related archive of any size without passing its records as arguments', () => {
+  note(fixture, 'Shared path.')
+  const own = resolveProject(fixture, data).archiveId
+  const large = 'd'.repeat(64)
+  mkdirSync(dirname(archiveFilename(data, large)), { recursive: true })
+  {
+    using other = new Database(archiveFilename(data, large))
+    other.exec('CREATE TABLE observations (id TEXT PRIMARY KEY, session_id TEXT, tool_use_id TEXT, request_hash TEXT, recorded_at INTEGER, result TEXT, note TEXT)')
+    const result = JSON.stringify({ projectRoot: fixture, worktreeRoot: fixture })
+    // More rows than a function call takes arguments.
+    other.run(`WITH RECURSIVE numbered(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM numbered WHERE n < 200000)
+      INSERT INTO observations SELECT 'row-' || n, 's', 't-' || n, 'h', n, ?, NULL FROM numbered`, [result])
+  }
+  using archive = open(fixture)
+  expect(archive.reconciliation().otherArchives).toEqual([
+    { archiveId: large, schema: 0, observations: 200_000, firstWrite: 1, lastWrite: 200_000, missingHere: 200_000 },
+  ])
+  expect(archive.historyAcross().archives.map(entry => entry.archiveId)).toEqual([own, large])
+})
