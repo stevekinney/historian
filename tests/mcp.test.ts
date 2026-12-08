@@ -68,6 +68,9 @@ test('stdio writes scoped notes and retains amendments and linked images', () =>
       'list_process_experiments', 'get_usage',
     ])
     expect(listed.tools.find(tool => tool.name === 'get_history')?.annotations?.readOnlyHint).toBe(true)
+    // An export asked for without a limit covers the whole selection, so the tool must not supply one.
+    expect(z.object({ properties: z.object({ limit: z.object({ default: z.unknown().optional() }) }) })
+      .parse(listed.tools.find(tool => tool.name === 'generate_artifact')?.inputSchema).properties.limit.default).toBeUndefined()
     expect(listed.tools.find(tool => tool.name === 'get_usage')?.annotations?.readOnlyHint).toBe(true)
     const usage = { session: 'session', from: 0, to: Date.now() }
     expect((await client.callTool({ name: 'get_usage', arguments: usage })).structuredContent)

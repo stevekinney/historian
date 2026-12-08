@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { z } from 'zod'
@@ -15,7 +15,8 @@ try {
     cpSync(resolve('plugin/.claude-plugin'), join(plugin, '.claude-plugin'), { recursive: true })
     cpSync(resolve('plugin/hooks/hooks.json'), join(plugin, 'hooks/hooks.json'))
     if (enabled) {
-      for (const file of ['capture.ts', 'capture-policy.ts', 'history-pane.ts', 'register.ts']) {
+      // Every module the Mod loads, so a new one never has to be added here by hand.
+      for (const file of readdirSync(resolve('plugin/hooks')).filter(name => name.endsWith('.ts') && !name.endsWith('.test.ts'))) {
         cpSync(resolve('plugin/hooks', file), join(plugin, 'hooks', file))
       }
     } else {
@@ -41,7 +42,7 @@ try {
           return { isError: true, result: 'fixture failure' }
         })
         on('process.run', (_api, event) => {
-          const { events, gaps: losses = [] } = JSON.parse(event.init?.stdin ?? '{}')
+          const { events = [], gaps: losses = [] } = JSON.parse(event.init?.stdin ?? '{}')
           observed += events.length
           for (const loss of losses) gaps += loss.dropped
           return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }

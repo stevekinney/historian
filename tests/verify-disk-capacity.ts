@@ -56,7 +56,7 @@ try {
   try {
     using database = new Database(archiveFilename(data, identity.archiveId))
     database.exec(`CREATE TABLE volume_pressure (bytes BLOB);
-      CREATE TRIGGER pressure BEFORE INSERT ON synthesis_jobs BEGIN
+      CREATE TRIGGER pressure AFTER INSERT ON observations BEGIN
         INSERT INTO volume_pressure VALUES (zeroblob(${bytesRequired}));
       END;`)
     const filler = join(volume, 'filler')

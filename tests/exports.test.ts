@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { openArchive } from '../source/archive'
 import type { IncomingEvidence } from '../source/capture-record'
+import { captureBatch } from '../source/capture-record'
 import { resolveProject } from '../source/project-identity'
 import { exportFixture } from './export-fixture'
 import type { ArtifactData } from '../source/artifact-snapshot'
@@ -113,7 +114,10 @@ test('portable reports cite the snapshot, apply revisions, include opted-in medi
   const fixture = exportFixture()
   try {
     const preview = fixture.export({ preview: true, includeImages: true })
-    expect(preview).toMatchObject({ count: 7, images: 1 })
+    // Two decisions, a correction and an image are listed. The activity they cite comes along as evidence.
+    expect(preview).toMatchObject({ count: 4, images: 1, omissions: [expect.stringMatching(/^Captured activity not listed: 1 records/)] })
+    // A limit asks for the latest records of every kind instead.
+    expect(fixture.export({ preview: true, includeImages: true, limit: 100 })).toMatchObject({ count: 7, images: 1, omissions: [] })
     expect(existsSync(join(fixture.projectRoot, 'historian-exports'))).toBe(false)
     const output = publication.parse(fixture.export({ kind: 'decision-map', includeImages: true }))
     const markdown = readFileSync(join(output.path, 'history.md'), 'utf8')
@@ -308,13 +312,19 @@ test('an export without a limit reads the whole selected range, and a limit says
       const data: ArtifactData = JSON.parse(readFileSync(join(publication.parse(archive.artifact(bind('generate_artifact'), input)).path, 'history.json'), 'utf8'))
       return data
     }
+    // Routine activity nobody cited is counted, not listed.
+    expect(archive.capture(captureBatch.parse({ events: [1, 2, 3].map(sequence => ({
+      projectRoot, sessionId: 'long-session', sourceId: 'routine-' + sequence, sequence, kind: 'tool.call', actor: 'tool', tool: 'test', outcome: 'success', observedAt: Date.now(),
+    })) }).events)).toBe(3)
     const whole = read({})
     expect(whole.entries).toHaveLength(230)
+    expect(whole.omissions).toEqual(['Captured activity not listed: 3 records that no decision or note cites. The timeline and build guide cover them.'])
     expect(whole.entries.at(0)?.text).toBe('Step 0 of the long build.')
     expect(whole.entries.at(-1)?.text).toBe('Step 229 of the long build.')
     expect(whole.omissions.filter(item => item.startsWith('Selection limit'))).toEqual([])
     const latest = read({ limit: 20 })
-    expect(latest.entries.map(entry => entry.text)).toEqual(Array.from({ length: 20 }, (_unused, index) => `Step ${210 + index} of the long build.`))
+    expect(latest.entries.filter(entry => entry.kind === 'note').map(entry => entry.text)).toEqual(Array.from({ length: 17 }, (_unused, index) => `Step ${213 + index} of the long build.`))
+    expect(latest.entries.filter(entry => entry.kind === 'observation')).toHaveLength(3)
     expect(latest.omissions).toContain('Selection limit reached: the latest 20 records are shown')
   } finally {
     archive.close()

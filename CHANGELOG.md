@@ -14,7 +14,8 @@
 - Record decisions when you ask for a retrospective or decision map, from the session you ask in, with the new `record_decisions` tool. Historian checks every quote against its source and sends no model request of its own.
 - Remove background synthesis: its queue, classifier, daily allowance, `automaticRequestsPerDay` setting, `manage authorize-synthesis`, and pending count. Decisions already recorded are kept.
 - Cite an event from the full record as evidence for a decision, a note, or a saved process review.
-- A retrospective or decision map covers the whole selected range. Pass `limit` for the latest records only.
+- A retrospective or decision map holds every decision, note, and image in the selected range with the activity they cite, instead of the latest 20 records. It says how much uncited activity it left out. Pass `limit` for the latest records of every kind.
+- An export reads the archive without holding its write lock, so a long export never delays a recording session.
 - This release moves each archive to schema 3 the first time it opens one. An earlier Historian cannot open a moved archive, so update every installation that shares an archive together.
 - Name the repository each event ran in, including work in other repositories and linked worktrees.
 - Index a forked or resumed session's inherited history once, under the session it came from.

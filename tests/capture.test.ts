@@ -257,7 +257,7 @@ test('a capture fixture keeps excluded input out of storage, diagnostics, record
     const database = archiveFilename(data, identity.archiveId)
     const archiveBytes = readFileSync(database).toString('utf8') + readFileSync(database + '-wal').toString('utf8')
     const token = archive.bind({ projectRoot, sessionId: 'privacy-session', toolUseId: 'export', operation: 'generate_artifact' })
-    const bundle = z.object({ path: z.string() }).parse(archive.artifact(token, {}))
+    const bundle = z.object({ path: z.string() }).parse(archive.artifact(token, { limit: 100 }))
     const outputs = ['history.json', 'index.html', 'history.md', 'manifest.json'].map(file => readFileSync(join(bundle.path, file), 'utf8'))
     for (const secret of secrets) {
       for (const sink of [rows, archiveBytes, ...outputs]) expect(sink).not.toContain(secret)

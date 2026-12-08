@@ -134,14 +134,14 @@ test('SIGKILL around recording decisions cannot lose or duplicate them', () =>
       evidence: [{ evidenceId: note.id, quote: text }], rationale: null,
     }], relationships: [] }
     const token = bind('decide', 'record_decisions')
-    const accepted = z.object({ state: z.literal('done'), claims: z.array(z.string()), duplicates: z.number() })
+    const accepted = z.object({ state: z.literal('done'), claims: z.array(z.string()), duplicates: z.number(), unlinked: z.number() })
     expect(accepted.parse(await killWriter(project, data, 'decide', 'before-commit', { token, input }))).toMatchObject({ duplicates: 0 })
     expect(archive.decisions()).toEqual([])
     // The rolled-back attempt did not spend its binding, so the same request can be made again.
     const committed = accepted.parse(await killWriter(project, data, 'decide', 'after-commit', { token, input }))
     expect(committed.claims).toHaveLength(1)
     expect(archive.decisions()).toHaveLength(1)
-    expect(accepted.parse(archive.decide(bind('again', 'record_decisions'), input))).toEqual({ state: 'done', claims: [], duplicates: 1 })
+    expect(accepted.parse(archive.decide(bind('again', 'record_decisions'), input))).toEqual({ state: 'done', claims: [], duplicates: 1, unlinked: 0 })
     expect(archive.decisions()).toHaveLength(1)
     expect(archive.history().map(row => row.receipt.id)).toEqual([note.id])
     using database = new Database(filename, { readonly: true })

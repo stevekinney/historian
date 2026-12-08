@@ -98,6 +98,13 @@ export function historyReferenceInScope(database: Database, id: string, scope: H
   ).get({ $id: id, ...scopeParameters(scope) }) !== null
 }
 
+/** Names the captured activity inside a scope, so an export can say how much of it is not listed. */
+export function activityInScope(database: Database, scope: HistoryScope) {
+  return database.query<{ id: string }, Record<string, string | number | null>>(
+    records + `SELECT id FROM history_records WHERE kind = 'observation' AND ${withinScope}`,
+  ).all(scopeParameters(scope)).map(row => row.id)
+}
+
 type RecordRow = {
   id: string; observation_id: string; recorded_at: number; session_id: string; worktree: string
   topic: string | null; status: string | null; kind: string; text: string; detail: string; origin: string
@@ -145,7 +152,12 @@ function assertHistoryRange(scope?: HistoryScope) {
   }
 }
 
-export function searchHistory(database: Database, filters: HistoryFilters, decisionsOnly = false) {
+/**
+ * Finds records, newest first. `decisionsOnly` keeps claims and notes that state a proposal, decision, experiment,
+ * outcome or correction. `deliberate` keeps everything a person or a session recorded on purpose and leaves out
+ * captured activity.
+ */
+export function searchHistory(database: Database, filters: HistoryFilters, decisionsOnly = false, deliberate = false) {
   assertHistoryRange(filters)
   const query = filters.query ?? null
   const rows = database.query<RecordRow, Record<string, string | number | null>>(records + `
@@ -155,13 +167,14 @@ export function searchHistory(database: Database, filters: HistoryFilters, decis
       AND ($topic IS NULL OR lower(topic) = lower($topic))
       AND ($status IS NULL OR status = $status)
       AND ($decisionsOnly = 0 OR kind = 'claim' OR (kind = 'note' AND status IN ('proposal', 'decision', 'experiment', 'outcome', 'correction')))
+      AND ($deliberate = 0 OR kind != 'observation')
     ORDER BY recorded_at DESC, session_id DESC, worktree DESC, json_extract(origin, '$.agentId') DESC,
       json_extract(origin, '$.sequence') DESC, id DESC
     LIMIT $limit OFFSET $offset`
   ).all({
     $query: query, ...scopeParameters(filters),
     $topic: filters.topic ?? null, $status: filters.status ?? null,
-    $limit: filters.limit + 1, $offset: filters.offset, $decisionsOnly: Number(decisionsOnly),
+    $limit: filters.limit + 1, $offset: filters.offset, $decisionsOnly: Number(decisionsOnly), $deliberate: Number(deliberate),
   })
   return {
     matches: rows.slice(0, filters.limit).map(({ detail: _detail, origin: _origin, text, ...row }) => ({

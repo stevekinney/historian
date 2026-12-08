@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -9,7 +9,7 @@ import { archiveFilename } from '../source/archive-storage'
 import { processReviewInput } from '../source/process-review'
 import { resolveProject } from '../source/project-identity'
 
-const accepted = z.object({ state: z.literal('done'), claims: z.array(z.string()), duplicates: z.number() })
+const accepted = z.object({ state: z.literal('done'), claims: z.array(z.string()), duplicates: z.number(), unlinked: z.number() })
 const sessionId = '7d1c2f6a-3b4e-4c5d-8e9f-0a1b2c3d4e5f'
 const chosen = 'We chose SQLite because the archive travels.'
 const replaced = 'We chose PostgreSQL instead once the service was shared.'
@@ -34,12 +34,19 @@ function fixture() {
       type, uuid, sessionId, cwd: project, gitBranch: 'storage', timestamp: new Date(Date.UTC(2026, 11, 1, 10, 0, second)).toISOString(),
       message: { role: type, content }, ...(type === 'user' ? { origin: { kind: 'human' } } : {}),
     })
+    const result = (uuid: string, id: string, toolUseResult: object, second: number) => ({
+      ...line(uuid, 'user', [{ type: 'tool_result', tool_use_id: id, content: '' }], second), origin: undefined, toolUseResult,
+    })
     writeFileSync(join(host, sessionId + '.jsonl'), [
       line('p1', 'user', 'Which store should the archive use?', 1),
       line('r1', 'assistant', [{ type: 'text', text: chosen + ' API_KEY=fixture-secret-value' }], 2),
+      line('a1', 'assistant', [{ type: 'tool_use', id: 'toolu_ask', name: 'AskUserQuestion', input: { questions: [{ question: 'Which store?', options: [{ label: 'SQLite' }, { label: 'PostgreSQL' }] }] } }], 3),
+      result('a2', 'toolu_ask', { questions: [{ question: 'Which store?' }], answers: { 'Which store?': 'SQLite, because it travels' } }, 4),
+      line('b1', 'assistant', [{ type: 'tool_use', id: 'toolu_bench', name: 'Bash', input: { command: 'bun run bench', description: 'Run the store benchmark' } }], 5),
+      result('b2', 'toolu_bench', { stdout: 'sqlite 1200 writes per second\npostgres 900 writes per second', stderr: '', interrupted: false }, 6),
     ].map(item => JSON.stringify(item)).join('\n') + '\n')
     archive.backfill(host)
-    return { prompt: sessionId + ':p1', reply: sessionId + ':r1' }
+    return { prompt: sessionId + ':p1', reply: sessionId + ':r1', answer: sessionId + ':toolu_ask', bench: sessionId + ':toolu_bench' }
   }
   return {
     project, data, archive, bind, note, decide, claim, session,
@@ -55,7 +62,7 @@ test('records two decisions with their evidence and the link between them, and n
   using work = fixture()
   const first = work.note(chosen)
   const second = work.note(replaced)
-  expect(work.decide({ claims: [], relationships: [] })).toEqual({ state: 'done', claims: [], duplicates: 0 })
+  expect(work.decide({ claims: [], relationships: [] })).toEqual({ state: 'done', claims: [], duplicates: 0, unlinked: 0 })
   expect(work.archive.decisions()).toEqual([])
   const recorded = work.decide({
     claims: [
@@ -93,7 +100,9 @@ test('a decision already recorded is not recorded again', () => {
   })
   expect(again.duplicates).toBe(1)
   expect(again.claims).toHaveLength(1)
-  expect(work.decide({ claims: [sqlite], relationships: [] })).toEqual({ state: 'done', claims: [], duplicates: 1 })
+  // The link named the skipped claim, so it is left out and counted.
+  expect(again.unlinked).toBe(1)
+  expect(work.decide({ claims: [sqlite], relationships: [] })).toEqual({ state: 'done', claims: [], duplicates: 1, unlinked: 0 })
   expect(work.archive.decisions().flatMap(row => row.result.claims.map((item: { key: string }) => item.key))).toEqual(['sqlite', 'postgres'])
 })
 
@@ -136,6 +145,59 @@ test('a cited event becomes one record that carries where and when it happened',
     observedAt: Date.UTC(2026, 11, 1, 10, 0, 2),
   })
   expect(work.archive.status()).toMatchObject({ observations: 1, decisions: 2 })
+  // The same decision from the same event is a repeat whichever words are quoted. From other evidence it is a new one.
+  expect(work.decide({ claims: [work.claim('repeat', 'The archive used SQLite.', events.reply, 'the archive travels')], relationships: [] }))
+    .toMatchObject({ claims: [], duplicates: 1 })
+  const elsewhere = work.note('We chose SQLite again for the second service.')
+  expect(work.decide({ claims: [work.claim('second', 'The archive used SQLite.', elsewhere.id, 'We chose SQLite again')], relationships: [] }).claims).toHaveLength(1)
+  expect(work.archive.status()).toMatchObject({ observations: 2, decisions: 3 })
+  // The review pane opens the cited event's record like any other.
+  expect(work.archive.pane({ limit: 5, offset: 0 }, false, pinned.id)).toMatchObject({ record: { id: pinned.id, provenance: { session: sessionId } } })
+})
+
+test('an answer, a command result and a title can be quoted as get_event returns them', () => {
+  using work = fixture()
+  const events = work.session()
+  const open = (id: string) => z.object({ title: z.string(), body: z.string(), output: z.string().optional(), answers: z.string().optional() })
+    .parse(work.archive.read('get_event', work.bind('get_event'), { id }))
+  const answer = open(events.answer)
+  const bench = open(events.bench)
+  expect(answer.answers).toContain('SQLite, because it travels')
+  expect(bench.output).toContain('sqlite 1200 writes per second')
+  const recorded = work.decide({ claims: [
+    { ...work.claim('answer', 'The owner picked SQLite.', events.answer, 'SQLite, because it travels'), attribution: 'user' },
+    { ...work.claim('bench', 'SQLite wrote faster in the benchmark.', events.bench, 'sqlite 1200 writes per second'), status: 'outcome', attribution: 'tool' },
+    { ...work.claim('ran', 'The store benchmark was run.', events.bench, bench.title), status: 'tried', attribution: 'model' },
+  ], relationships: [] })
+  expect(recorded.claims).toHaveLength(3)
+  // What the person answered, what the command printed and what the model ran are three records with three authors.
+  const voices = work.archive.history().map(row => row.receipt).filter(item => 'sourceId' in item)
+  expect(voices.map(item => [item.sourceId, item.actor]).sort()).toEqual([[events.answer, 'user'], [events.bench, 'model'], [events.bench, 'tool']])
+  // The answer cannot be credited to the model, which only asked.
+  expect(() => work.decide({ claims: [{ ...work.claim('asked', 'The model picked SQLite.', events.answer, 'SQLite, because it travels'), attribution: 'model' }], relationships: [] }))
+    .toThrow('historian_attribution_invalid')
+})
+
+test('a decision that cites an event stays in a date selection around the event, not around the citation', () => {
+  using work = fixture()
+  const events = work.session()
+  const at = Date.UTC(2026, 11, 1, 10, 0, 2)
+  const [claimId] = work.decide({ claims: [work.claim('sqlite', 'The archive used SQLite.', events.reply, 'We chose SQLite')], relationships: [] }).claims
+  const scope = { from: at - 1000, to: at + 1000 }
+  expect(work.archive.read('get_history', work.bind('get_history'), { id: claimId, evidenceDepth: 1, scope })).toMatchObject({
+    text: 'The archive used SQLite.', evidence: [{ text: expect.stringContaining(chosen) }],
+  })
+  expect(work.archive.read('search_history', work.bind('search_history'), { ...scope, topic: 'Storage' })).toMatchObject({ matches: [{ id: claimId }] })
+  expect(work.archive.read('search_history', work.bind('search_history'), { from: at + 60_000, topic: 'Storage' })).toMatchObject({ matches: [] })
+  const exported = z.object({ path: z.string() }).parse(work.archive.artifact(work.bind('generate_artifact'), { kind: 'decision-map', ...scope }))
+  const data = z.object({ entries: z.array(z.object({ id: z.string(), at: z.number() })), omissions: z.array(z.string()) })
+    .parse(JSON.parse(readFileSync(join(exported.path, 'history.json'), 'utf8')))
+  expect(data.entries).toContainEqual({ id: claimId, at })
+  expect(data.omissions.filter(item => item.startsWith('Evidence omitted'))).toEqual([])
+  const review = work.archive.recordProcessReview(work.bind('record_process_review', sessionId), processReviewInput.parse({
+    scope, findings: [{ stage: 'design', kind: 'observation', text: 'The store was settled in one reply.', evidenceIds: [events.reply] }], proposals: [],
+  }))
+  expect(z.object({ id: z.uuid() }).safeParse(review).success).toBe(true)
 })
 
 test('a note and a saved process review accept event IDs as evidence', () => {

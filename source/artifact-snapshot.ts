@@ -4,11 +4,12 @@ import { basename } from 'node:path'
 import { z } from 'zod'
 import { excerpt } from '../plugin/hooks/capture-policy.ts'
 import { recordKinds } from './record-artifact.ts'
-import { effectiveRevision, getHistory, historyFilters, historyReferenceInScope, recordProvenance, searchHistory } from './history-lookup.ts'
+import { activityInScope, effectiveRevision, getHistory, historyFilters, historyReferenceInScope, recordProvenance, searchHistory } from './history-lookup.ts'
 
 export const artifactInput = historyFilters.omit({ offset: true }).extend({
   kind: z.enum(['retrospective', 'decision-map', ...recordKinds]).default('retrospective'),
-  // Without a limit an export reads the whole selected range. A limit asks for the latest records only.
+  // Without a limit an export holds every decision, note and image in the selected range, with the activity they
+  // cite. A limit asks instead for the latest records of every kind, captured activity included.
   limit: historyFilters.shape.limit.unwrap().optional(),
   repository: z.string().min(1).max(4096).optional(),
   branch: z.string().min(1).max(256).optional(),
@@ -84,17 +85,18 @@ function groupEpisodes(entries: ArtifactEntry[], edges: ArtifactEdge[], claims: 
   return episodes
 }
 
-/** The most records one retrospective or decision map holds. A larger selection says that it was cut. */
-export const maximumEntries = 5000
+/** The most decisions, notes and images one retrospective or decision map holds. A larger selection says that it was cut. */
+export const maximumEntries = 2000
 
 /** Selects the story and its bounded closure using the caller's SQLite snapshot. */
 export function artifactSnapshot(database: Database, input: ArtifactInput, page = { offset: 0, decisionsOnly: false }) {
   const pageSize = historyFilters.shape.limit.unwrap().maxValue ?? 100
-  const first = searchHistory(database, { ...input, limit: input.limit ?? pageSize, offset: page.offset }, page.decisionsOnly)
+  const whole = input.limit === undefined
+  const first = searchHistory(database, { ...input, limit: input.limit ?? pageSize, offset: page.offset }, page.decisionsOnly, whole)
   const scale = { matches: [...first.matches], nextOffset: first.nextOffset }
   // An export without a limit follows every page, up to a stated bound that keeps one file readable.
-  while (input.limit === undefined && scale.nextOffset !== null && scale.matches.length < maximumEntries) {
-    const next = searchHistory(database, { ...input, limit: pageSize, offset: scale.nextOffset }, page.decisionsOnly)
+  while (whole && scale.nextOffset !== null && scale.matches.length < maximumEntries) {
+    const next = searchHistory(database, { ...input, limit: pageSize, offset: scale.nextOffset }, page.decisionsOnly, whole)
     scale.matches.push(...next.matches)
     scale.nextOffset = next.nextOffset
   }
@@ -205,6 +207,10 @@ export function artifactSnapshot(database: Database, input: ArtifactInput, page 
       attachments: [...record.attachments.map((attachment: { id: string }) => attachment.id), ...(row.kind === 'image' ? [row.id] : [])]
         .filter(id => media.has(id)),
     })
+  }
+  if (whole && !input.topic && !input.status && !input.query) {
+    const unlisted = activityInScope(database, input).filter(id => !evidence.has(id)).length
+    if (unlisted) omissions.add(`Captured activity not listed: ${unlisted} records that no decision or note cites. The timeline and build guide cover them.`)
   }
   const gaps = database.query<{ lost: number }, []>('SELECT lost FROM capture_health WHERE id = 1').get()?.lost ?? 0
   const files = [...media.values()]

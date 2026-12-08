@@ -85,7 +85,7 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
   const isEvent = database.query<{ id: string }, [string]>('SELECT id FROM events WHERE id = ?')
   /** Gives a cited event a record of its own, and leaves a record ID as it is. */
   function citable(id: string) {
-    return isEvent.get(id) ? citeEvidence(database, identity, id, [], settings(), Date.now()).id : id
+    return isEvent.get(id) ? citeEvidence(database, identity, id, [], settings(), Date.now()).items[0].id : id
   }
 
   const findObservation = database.query<{ request_hash: string; result: string }, [string, string]>(
@@ -251,11 +251,15 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
     },
     artifact(token: string | undefined, input: unknown) {
       const selection = artifactInput.parse(input)
-      const snapshot = database.transaction(() => {
+      database.transaction(() => {
         if (!findBinding.get(token ?? '', identity.projectRoot, 'generate_artifact', Date.now())) {
           throw new ArchiveError('historian_context_unavailable')
         }
         database.run('DELETE FROM bindings WHERE token = ?', [token ?? ''])
+      })
+      // Reading a long history takes time. A read transaction gives one consistent view without holding the write
+      // lock, so sessions that are recording are never kept waiting by an export.
+      const snapshot = database.transaction(() => {
         if (selection.snapshot) return null
         const kind = recordKinds.find(candidate => candidate === selection.kind)
         if (!kind) return artifactSnapshot(database, selection)
@@ -267,7 +271,7 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
           offset = found.nextOffset
         }
         return buildRecord(database, kind, selection, settings().excludedPaths, notes)
-      })
+      }, 'DEFERRED')
       const archiveDirectory = () => realpathSync(dirname(archiveFilename(dataDirectory, identity.archiveId)))
       if (snapshot && 'cited' in snapshot) {
         if (selection.preview) return { count: snapshot.counts.events, counts: snapshot.counts, range: snapshot.range, repositories: snapshot.repositories, images: 0, omissions: [] }
