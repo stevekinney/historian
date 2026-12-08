@@ -246,7 +246,6 @@ try {
   const beforeSwitch = readReceipts().length
   const requestRecorded = join(root, 'interactive-request-recorded')
   const switchFinished = join(root, 'interactive-switch-finished')
-  const transcripts = new Bun.Glob('*/' + switchSession + '.jsonl')
   const interactiveEnvironment: Record<string, string | undefined> = {
     ...environment, TERM: 'xterm-256color',
     HISTORIAN_REHEARSAL_API_KEY: process.env.ANTHROPIC_API_KEY,
@@ -296,38 +295,24 @@ try {
   const requestQuery = monitor.query<{ found: number }, [string]>(`
     SELECT 1 AS found FROM observations WHERE session_id = ? AND json_extract(result, '$.recordingRequest') IS NOT NULL LIMIT 1
   `)
+  // The session's second turn runs in the second project, whose archive the hooks write to. The archives say when
+  // each step is done; the host's own transcript is not read, because the host decides whether to keep one.
+  using moved = new Database(join(data, 'projects', independent.receipt.archiveId, 'history.sqlite'), { readonly: true })
+  const turnFinished = moved.query<{ found: number }, [string]>(`
+    SELECT 1 AS found FROM observations WHERE session_id = ? AND json_extract(result, '$.kind') = 'turn.complete' LIMIT 1
+  `)
   const signalRequest = setInterval(() => {
     if (!existsSync(requestRecorded) && requestQuery.get(switchSession)) writeFileSync(requestRecorded, '')
-    if (existsSync(switchFinished)) return
-    const [file] = transcripts.scanSync(join(configuration, 'projects'))
-    if (!file) return
-    const completeLines = readFileSync(join(configuration, 'projects', file), 'utf8').split('\n').slice(0, -1)
-    const blocks = completeLines.flatMap(line => {
-      const parsed = eventSchema.safeParse(JSON.parse(line))
-      return parsed.success && (parsed.data.type === 'assistant' || parsed.data.type === 'user') ? parsed.data.message?.content ?? [] : []
-    })
-    const call = blocks.find(block => block.type === 'tool_use' && block.name === toolPrefix + 'record_note' &&
-      z.object({ text: z.string().regex(/^Historian interactive switch fixture\.?$/) }).safeParse(block.input).success)
-    if (call && blocks.some(block => block.type === 'tool_result' && block.tool_use_id === call.id)) writeFileSync(switchFinished, '')
+    if (!existsSync(switchFinished) && turnFinished.get(switchSession)) writeFileSync(switchFinished, '')
   }, 250)
   try {
     assert.equal(await switchChild.exited, 0, 'Interactive Claude project switch failed')
   } finally {
     clearInterval(signalRequest)
   }
-  const paths = [...transcripts.scanSync(join(configuration, 'projects'))]
-  assert.equal(paths.length, 1)
-  const transcript = readFileSync(join(configuration, 'projects', paths[0]), 'utf8').trim().split('\n')
-    .map(line => eventSchema.parse(JSON.parse(line)))
-  assert(transcript.some(event => event.subtype === 'local_command' && event.cwd === projectB &&
-    String(event.content).includes('Moved to ' + projectB)), 'Claude did not confirm the project switch')
-  const calls = transcript.filter(event => event.type === 'assistant' || event.type === 'user')
-    .flatMap(event => event.message?.content ?? [])
-  const recordingCalls = calls.filter(block => block.type === 'tool_use' && block.name === toolPrefix + 'record_note')
-  const [requestedCall, switchCall] = recordingCalls
-  assert.equal(recordingCalls.length, 2)
   const afterSwitch = readReceipts()
-  const requested = afterSwitch.find(candidate => candidate.receipt.toolUseId === requestedCall.id)
+  const recorded = afterSwitch.filter(candidate => candidate.receipt.sessionId === switchSession)
+  const requested = recorded.find(candidate => /interactive request fixture/.test(candidate.note ?? ''))
   assert(requested?.receipt.recordingRequest, 'Missing host-attested recording request')
   assert.equal(requested.receipt.actor, 'model')
   assert.equal(requested.receipt.projectRoot, projectA)
@@ -341,17 +326,17 @@ try {
     assert.equal(source.turnId, requested.receipt.turnId)
     assert.match(source.text, /Choose SQLite for the interactive request fixture/)
   }
-  if (afterSwitch.length === beforeSwitch + 2) {
-    const row = afterSwitch.find(candidate => candidate.receipt.toolUseId === switchCall.id)
-    assert.equal(row?.receipt.projectRoot, projectB)
-    assert.equal(row?.receipt.sessionId, switchSession)
-    assert.equal(row?.receipt.recordingRequest, undefined)
-  } else {
-    assert.equal(afterSwitch.length, beforeSwitch + 1)
-    assert(calls.some(block => block.type === 'tool_result' && block.tool_use_id === switchCall.id &&
-      String(block.content).includes('historian_context_unavailable')))
-  }
-  console.log('User-requested model note provenance, user install, second project, and /cd isolation verified')
+  // A note recorded after the move belongs to the project the session moved into, and to the same session.
+  const switched = recorded.find(candidate => /^Historian interactive switch fixture\.?$/.test(candidate.note ?? ''))
+  assert(switched, 'The note recorded after /cd was refused')
+  assert.equal(switched.receipt.projectRoot, projectB)
+  assert.equal(switched.receipt.archiveId, independent.receipt.archiveId)
+  assert.equal(switched.receipt.recordingRequest, undefined)
+  assert.equal(recorded.length, 2)
+  assert.equal(afterSwitch.length, beforeSwitch + 2)
+  const switchedHistory = history.parse(JSON.parse(run([companion, 'manage', 'history'], projectB)))
+  assert.deepEqual(switchedHistory.map(row => row.receipt.id).sort(), [independent.receipt.id, switched.receipt.id].sort())
+  console.log('User-requested model note provenance, user install, second project, and a note after /cd recorded in the second project verified')
 
   const before = readReceipts().length
   await withSession(projectA, ['--settings', '{"disableAllHooks":true}'], async send => {
@@ -411,7 +396,7 @@ try {
   const reinstalled = history.parse(JSON.parse(run([companion, 'manage', 'history'], linked)))
   assert(reinstalled.some(row => row.receipt.id === branch.receipt.id))
   assert(reinstalled.some(row => row.receipt.id === cleared.receipt.id))
-  assert.deepEqual(history.parse(JSON.parse(run([companion, 'manage', 'history'], projectB))), independentHistory)
+  assert.deepEqual(history.parse(JSON.parse(run([companion, 'manage', 'history'], projectB))), switchedHistory)
   console.log('Project histories survived plugin uninstall and reinstall')
   const modelProbe = join(root, 'model-probe')
   mkdirSync(join(modelProbe, '.claude-plugin'), { recursive: true })
@@ -445,7 +430,7 @@ try {
   console.log('Live classifier and completion verified on synthetic evidence')
   run([companion, 'manage', 'purge', cleared.receipt.archiveId], projectA)
   assert.deepEqual(JSON.parse(run([companion, 'manage', 'history'], linked)), [])
-  assert.deepEqual(history.parse(JSON.parse(run([companion, 'manage', 'history'], projectB))), independentHistory)
+  assert.deepEqual(history.parse(JSON.parse(run([companion, 'manage', 'history'], projectB))), switchedHistory)
   assert(existsSync(join(artifact.path, 'manifest.json')))
   console.log('Purging the installed archive leaves independent history and owned exports intact')
   rmSync(root, { force: true, recursive: true })

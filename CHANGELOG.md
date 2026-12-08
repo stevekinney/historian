@@ -1,5 +1,9 @@
 # Historian release notes
 
+## Unreleased
+
+- Fix notes, decisions, and searches failing with `historian_context_unavailable` after `/cd` into another project in Claude Code. The host keeps Historian's server running across the switch, so the server now works in the project that issued the host's single-use binding. A request still reads and writes only that one project.
+
 ## 0.2.0
 
 - Preserve each recorded session's complete host transcript in the project archive, including subagent transcripts, stored tool results, and workflow files. The copy is verbatim and compressed. Pause stops it and purge removes it.

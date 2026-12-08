@@ -22,13 +22,14 @@ type StdioFixture = {
   call: (tool: z.infer<typeof operation>, args: Record<string, unknown>, token?: string) => ReturnType<Client['callTool']>
 }
 
-async function withStdio(check: (fixture: StdioFixture) => Promise<void>) {
+async function withStdio(check: (fixture: StdioFixture) => Promise<void>, prepare?: (project: string) => void) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'historian-mcp-')))
   const project = join(directory, 'project')
   const foreignProject = join(directory, 'foreign')
   const data = join(directory, 'archive')
   mkdirSync(project)
   mkdirSync(foreignProject)
+  prepare?.(project)
   const archive = openArchive(data, resolveProject(project))
   const foreign = openArchive(data, resolveProject(foreignProject))
   const client = new Client({ name: 'historian-test', version: '1' })
@@ -87,7 +88,10 @@ test('stdio writes scoped notes and retains amendments and linked images', () =>
     const external = foreign.record('record_note', binding('record_note', true), 'Foreign record')
     expect((await call('record_note', { text: 'Foreign citation', evidenceIds: [external.id] })).structuredContent)
       .toEqual({ code: 'historian_reference_unavailable' })
+    // A binding the host issued for another project reads that project and nothing of this one.
     expect((await call('get_history', { id: first.id }, binding('get_history', true))).structuredContent)
+      .toEqual({ code: 'historian_reference_unavailable' })
+    expect((await call('get_history', { id: first.id }, randomUUID())).structuredContent)
       .toEqual({ code: 'historian_context_unavailable' })
 
     const correction = receipt.parse((await call('record_note', {
@@ -118,6 +122,79 @@ test('stdio writes scoped notes and retains amendments and linked images', () =>
     expect((await call('get_history', { id: correction.id })).structuredContent).toMatchObject({
       evidence: [{ id: first.id, text: request.text }],
     })
+  }))
+
+test('a note bound to the project a session moved into is recorded there, by a server launched in the first project', () =>
+  withStdio(async ({ project, archive, foreign, call, binding }) => {
+    const foreignProject = join(project, '..', 'foreign')
+    const receipt = z.object({ id: z.uuid(), projectRoot: z.string() })
+    // The host issues the binding for the project the session is in now. The server still runs where the session began.
+    const moved = receipt.parse((await call('record_note', { text: 'Recorded after the move.' }, binding('record_note', true))).structuredContent)
+    expect(moved.projectRoot).toBe(foreignProject)
+    expect(foreign.history().map(row => row.receipt.id)).toContain(moved.id)
+    expect(archive.history().map(row => row.receipt.id)).not.toContain(moved.id)
+    // A binding is spent once, wherever it was issued, and a search through one finds only its own project.
+    const spent = binding('record_note', true)
+    await call('record_note', { text: 'Second note after the move.' }, spent)
+    expect((await call('record_note', { text: 'Reused binding.' }, spent)).structuredContent).toEqual({ code: 'historian_context_unavailable' })
+    archive.record('record_note', binding('record_note'), 'Recorded before the move.')
+    expect((await call('search_history', { query: 'recorded' }, binding('search_history', true))).structuredContent)
+      .toMatchObject({ matches: [{ id: moved.id }], nextOffset: null })
+    expect((await call('search_history', { query: 'before' }, binding('search_history', true))).structuredContent)
+      .toMatchObject({ matches: [] })
+  }))
+
+test('a binding in another archive is refused unless its own project resolves to that archive', () =>
+  withStdio(async ({ project, archive, foreign, call, binding }) => {
+    const data = join(project, '..', 'archive')
+    const foreignArchive = archiveFilename(data, resolveProject(join(project, '..', 'foreign')).archiveId)
+    for (const root of [project, join(project, '..', 'removed'), 'relative']) {
+      const token = binding('record_note', true)
+      {
+        using database = new Database(foreignArchive)
+        database.run('UPDATE bindings SET project_root = ? WHERE token = ?', [root, token])
+      }
+      expect((await call('record_note', { text: 'Refused.' }, token)).structuredContent).toEqual({ code: 'historian_context_unavailable' })
+      using database = new Database(foreignArchive, { readonly: true })
+      expect(database.query('SELECT 1 FROM bindings WHERE token = ?').get(token)).not.toBeNull()
+    }
+    expect(archive.history()).toEqual([])
+    expect(foreign.history()).toEqual([])
+  }))
+
+test('a note bound to a folder inside the launch repository is recorded for that folder', () =>
+  withStdio(async ({ project, archive, call }) => {
+    const folder = join(project, 'packages', 'application')
+    expect(resolveProject(folder).archiveId).toBe(resolveProject(project).archiveId)
+    // The Mod binds from the folder the session is in, as the companion's bind command does.
+    const nested = openArchive(join(project, '..', 'archive'), resolveProject(folder))
+    const token = nested.bind({ projectRoot: folder, sessionId: 'session', toolUseId: randomUUID(), operation: 'record_note' })
+    nested.close()
+    const receipt = z.object({ id: z.uuid(), projectRoot: z.string() })
+      .parse((await call('record_note', { text: 'Recorded inside the launch repository.' }, token)).structuredContent)
+    expect(receipt.projectRoot).toBe(folder)
+    expect(archive.history().map(row => row.receipt.id)).toEqual([receipt.id])
+  }, project => {
+    mkdirSync(join(project, 'packages', 'application'), { recursive: true })
+    expect(Bun.spawnSync(['git', 'init', '--quiet', project]).exitCode).toBe(0)
+  }))
+
+test('a note bound to a folder inside another repository is recorded in that repository', () =>
+  withStdio(async ({ project, call }) => {
+    const data = join(project, '..', 'archive')
+    const folder = join(project, '..', 'repository', 'packages', 'application')
+    mkdirSync(folder, { recursive: true })
+    expect(Bun.spawnSync(['git', 'init', '--quiet', join(project, '..', 'repository')]).exitCode).toBe(0)
+    const nested = openArchive(data, resolveProject(folder))
+    try {
+      const token = nested.bind({ projectRoot: folder, sessionId: 'session', toolUseId: randomUUID(), operation: 'record_note' })
+      const receipt = z.object({ id: z.uuid(), projectRoot: z.string() })
+        .parse((await call('record_note', { text: 'Recorded inside the repository.' }, token)).structuredContent)
+      expect(receipt.projectRoot).toBe(folder)
+      expect(nested.history().map(row => row.receipt.id)).toEqual([receipt.id])
+    } finally {
+      nested.close()
+    }
   }))
 
 test('an open Claude MCP connection retains evidence and accepts Codex writes after git init', () =>
@@ -220,7 +297,7 @@ test('stdio paginates search and reopens frozen exports and cited episodes', () 
     expect((await call('get_history', { id: correction.id, ...scoped })).structuredContent)
       .toEqual({ code: 'historian_reference_unavailable' })
     expect((await call('get_history', { id: episodeId }, binding('get_history', true))).structuredContent)
-      .toEqual({ code: 'historian_context_unavailable' })
+      .toEqual({ code: 'historian_reference_unavailable' })
   }))
 
 test('stdio searches the full record and reads one event, scoped to the project and redacted', () =>
@@ -242,7 +319,8 @@ test('stdio searches the full record and reads one event, scoped to the project 
     const event = (await call('get_event', { id: sessionId + ':toolu_deploy' })).structuredContent
     expect(event).toMatchObject({ body: 'wrangler deploy --var TOKEN=[redacted]', output: 'Error: Exit code 1' })
     expect((await call('get_event', { id: 'missing' })).isError).toBe(true)
-    expect((await call('search_events', { query: 'wrangler' }, binding('search_events', true))).isError).toBe(true)
+    // A binding issued for another project searches that project, which holds none of this one's events.
+    expect((await call('search_events', { query: 'wrangler' }, binding('search_events', true))).structuredContent).toMatchObject({ matches: [] })
   }))
 
 test('a local owner correction takes precedence over a later model amendment and stays in the portable history', () => {
@@ -402,7 +480,7 @@ test('saved process reviews retain scoped evidence, experiments and dated outcom
       experiments: [{ id: experimentId, outcomes: [] }],
     })
     expect((await call('list_process_experiments', {}, binding('list_process_experiments', true))).structuredContent)
-      .toEqual({ code: 'historian_context_unavailable' })
+      .toMatchObject({ experiments: [] })
     const assessment = { experimentId, result: 'missed', recommendation: 'change', reason: 'One plan reopened.', outcomeIds: [outcome.id, later.id] }
     const followUp = { scope: review.scope, findings: [], assessments: [assessment] }
     expect((await call('record_process_review', { ...followUp, assessments: [{ ...assessment, outcomeIds: [randomUUID()] }] })).structuredContent)

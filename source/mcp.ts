@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { realpathSync } from 'node:fs'
+import { readdirSync, realpathSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
@@ -71,13 +71,60 @@ export async function serveHistorian(dataDirectory: string, profile: 'owner' | '
     return current
   }
 
+  /**
+   * The project a binding was issued for. Claude Code keeps this server running when a session moves to another
+   * project with `/cd`, so the server's own project is where the session began, not where it is now. The Mod
+   * issues each binding in the archive of the session's current project, and a model cannot supply one, so the
+   * archive that holds the binding names the project. Nothing in the tool's arguments does.
+   */
+  function boundProject(token: string, launch: ReturnType<typeof getProject>) {
+    const issued = (archiveId: string) => {
+      try {
+        using database = new Database(archiveFilename(dataDirectory, archiveId), true)
+        return database.query<{ project_root: string }, [string, number]>(
+          'SELECT project_root FROM bindings WHERE token = ? AND expires_at > ?').get(token, Date.now())
+      } catch {
+        // An archive that cannot be read holds no binding this server can use.
+        return null
+      }
+    }
+    // The project the binding names must still resolve to the archive it was found in.
+    const named = (archiveId: string, projectRoot: string) => {
+      let identity: ReturnType<typeof resolveProject> | undefined
+      try {
+        identity = resolveProject(projectRoot, dataDirectory)
+      } catch {
+        // A binding whose project cannot be resolved is refused below.
+      }
+      if (identity?.archiveId !== archiveId || identity.projectRoot !== projectRoot) throw new ArchiveError('historian_context_unavailable')
+      return identity
+    }
+    // A move within the launch repository keeps the archive and changes only the folder.
+    const local = issued(launch.archiveId)
+    if (local) return local.project_root === launch.projectRoot ? launch : named(launch.archiveId, local.project_root)
+    let archives: string[]
+    try {
+      archives = readdirSync(join(dataDirectory, 'projects'))
+    } catch {
+      return launch
+    }
+    for (const archiveId of archives) {
+      if (archiveId === launch.archiveId || !/^[\da-f]{64}$/.test(archiveId)) continue
+      const binding = issued(archiveId)
+      if (binding) return named(archiveId, binding.project_root)
+    }
+    // No archive issued it. The launch archive refuses it with the same error as any unknown binding.
+    return launch
+  }
+
   const server = new McpServer({ name: manifest.name, version: manifest.version })
 
   async function invoke(tool: z.infer<typeof operation>, binding: string | undefined, input: (archive: ReturnType<typeof openArchive>, token: string) => Record<string, unknown> | Promise<Record<string, unknown>>, metadata?: unknown) {
     try {
       const context = codex ? codexContext(metadata) : undefined
       if (!owner && (codex ? !context : !binding)) throw new ArchiveError('historian_context_unavailable')
-      const current = getProject()
+      const launch = getProject()
+      const current = !codex && !owner && binding ? boundProject(binding, launch) : launch
       const archive = openArchive(dataDirectory, current)
       try {
         const token = context ? archive.bind({ ...context, projectRoot: current.projectRoot, operation: tool }) : owner ?
