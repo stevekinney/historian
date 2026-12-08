@@ -1,6 +1,6 @@
 # Historian release notes
 
-## Unreleased
+## 0.2.1
 
 - Fix notes, decisions, and searches failing with `historian_context_unavailable` after `/cd` into another project in Claude Code. The host keeps Historian's server running across the switch, so the server now works in the project that issued the host's single-use binding. A request still reads and writes only that one project.
 

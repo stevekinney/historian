@@ -36,8 +36,8 @@ Run `bun install --frozen-lockfile` and `bun run build:release` to build two por
 Starting with Historian `0.1.3`, use the same `install-historian` script for a fresh portable install or an upgrade. Download it with `SHA256SUMS` and the ZIP for your host from the corresponding [GitHub release](https://github.com/stevekinney/historian/releases) into one directory, then run it from your project.
 
 ```sh
-sh /path/to/release/install-historian claude 0.2.0
-sh /path/to/release/install-historian codex 0.2.0
+sh /path/to/release/install-historian claude 0.2.1
+sh /path/to/release/install-historian codex 0.2.1
 ```
 
 The installer checks the selected ZIP's SHA-256 before extracting it and registering the local marketplace. Installed marketplace files live under `~/.local/share/historian/marketplaces/` by default. Set `HISTORIAN_INSTALL_DIRECTORY` to choose another location. Review and trust the installed Codex hooks before starting a new session.
@@ -51,8 +51,8 @@ Run `bun run verify:clean-install` to rehearse both Node installs with Bun off t
 Run `bun run build:native-release` on macOS to build platform-specific ZIPs for macOS arm64 and x64 and glibc Linux arm64 and x64. The ZIPs and their checksum list live directly under `release/`. The macOS executables are ad-hoc signed for local rehearsal. Pass `--native` to select the executable for your operating system and CPU.
 
 ```sh
-sh /path/to/release/install-historian --native claude 0.2.0
-sh /path/to/release/install-historian --native codex 0.2.0
+sh /path/to/release/install-historian --native claude 0.2.1
+sh /path/to/release/install-historian --native codex 0.2.1
 ```
 
 Run `bun run verify:clean-native-install` locally to verify checksum rejection, binary architecture, and the installed hook or MCP entry point. The credentialed `verify:release` includes this check and the live Claude gates.
