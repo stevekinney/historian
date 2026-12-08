@@ -4,17 +4,16 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import type { ArtifactData, ArtifactEvidence, ArtifactEntry, artifactSnapshot } from './artifact-snapshot.ts'
 import { ArchiveError } from './project-identity.ts'
+import { markdownText, renderRecord, type RecordData } from './record-artifact.ts'
 
-const renderer = 'historian-reader-v6'
+const renderer = 'historian-reader-v7'
 function sha(value: string | Uint8Array) {
   return createHash('sha256').update(value).digest('hex')
 }
 function html(value: string) {
   return value.replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character] ?? '')
 }
-function markdown(value: string) {
-  return html(value.replace(/\s+/g, ' ')).replace(/[\x60*_[\]#~!|]/g, '\\$&')
-}
+const markdown = markdownText
 function time(value: number) { return new Date(value).toISOString() }
 function provenanceFields(item: ArtifactEvidence): [string, string | number | null][] {
   const context = item.provenance
@@ -183,11 +182,27 @@ export function readArtifact(root: string, archiveId: string, id: string) {
 export function writeArtifact(archiveDirectory: string, archiveId: string, snapshot: ReturnType<typeof artifactSnapshot>) {
   const contents = new Map<string, string | Uint8Array>(Object.entries(render(snapshot.data)))
   for (const file of snapshot.files) contents.set(file.name, file.bytes)
-  const body = {
-    archiveId, schema: 1, renderer, kind: snapshot.data.kind,
+  return publish(archiveDirectory, archiveId, contents, snapshot.files.length > 0, {
+    kind: snapshot.data.kind,
     selected: snapshot.data.entries.map(entry => entry.id),
     highWater: Math.max(0, ...snapshot.data.entries.map(entry => entry.at)),
     omissions: snapshot.data.omissions,
+  })
+}
+
+/** Publishes a timeline, guide or obstacle review built from the event index. */
+export function writeRecordArtifact(archiveDirectory: string, archiveId: string, data: RecordData) {
+  return publish(archiveDirectory, archiveId, new Map(Object.entries(renderRecord(data))), false, {
+    kind: data.kind, selected: data.cited.map(event => event.id), highWater: data.range.last, omissions: [],
+  })
+}
+
+function publish(
+  archiveDirectory: string, archiveId: string, contents: Map<string, string | Uint8Array>, media: boolean,
+  description: { kind: string; selected: string[]; highWater: number; omissions: string[] },
+) {
+  const body = {
+    archiveId, schema: 1, renderer, ...description,
     files: Object.fromEntries([...contents].map(([name, bytes]) => [name, sha(bytes)])),
   }
   const manifestId = sha(JSON.stringify(body))
@@ -197,7 +212,7 @@ export function writeArtifact(archiveDirectory: string, archiveId: string, snaps
   const stage = join(root, '.staging-' + randomUUID())
   mkdirSync(stage, { mode: 0o700 })
   try {
-    if (snapshot.files.length) mkdirSync(join(stage, 'media'))
+    if (media) mkdirSync(join(stage, 'media'))
     for (const [name, bytes] of contents) writeFileSync(join(stage, name), bytes, { flag: 'wx' })
     writeFileSync(join(stage, 'manifest.json'), JSON.stringify({ manifestId, ...body }, null, 2) + '\n', { flag: 'wx' })
     try {

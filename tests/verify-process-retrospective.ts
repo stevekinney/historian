@@ -85,7 +85,7 @@ const output = z.object({
 })
 const prompt = `/historian:process-retrospective Review intake, plan review, design, and code review for epoch milliseconds ${from} through ${to} inclusive. Use exactly that from/to scope in search_history and list_process_experiments. Return JSON that matches the provided schema. Use an observation for each stage, evidence references for recurring friction and its counterexample, gaps in observed outcomes, and measurable experiments. Resolve supporting records with get_history. Assess every past experiment against its original success measure with cited outcome IDs. Save the review once with record_process_review, preserving the exact from/to scope, all four stages, the cited counterexample, the experiment assessments, and at least one proposed experiment.`
 const result = Bun.spawnSync(['claude', '-p', prompt, '--model', 'haiku', '--output-format', 'stream-json', '--verbose',
-  '--permission-mode', 'dontAsk', '--tools', '', '--allowedTools', ['search_history', 'get_history', 'record_process_review', 'list_process_experiments'].map(tool => 'mcp__plugin_historian_historian__' + tool).join(','),
+  '--permission-mode', 'dontAsk', '--tools', '', '--allowedTools', ['search_history', 'get_history', 'search_events', 'get_event', 'record_process_review', 'list_process_experiments'].map(tool => 'mcp__plugin_historian_historian__' + tool).join(','),
   '--json-schema', JSON.stringify(z.toJSONSchema(output, { target: 'draft-7' })), '--plugin-dir', resolve('plugin')], {
   cwd: project, env: { ...process.env, CLAUDE_CONFIG_DIR: join(fixture, 'claude'), HISTORIAN_DATA_DIRECTORY: data, ENABLE_TOOL_SEARCH: 'false' },
   stdout: 'pipe', stderr: 'pipe', timeout: 120_000,

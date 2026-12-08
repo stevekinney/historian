@@ -111,7 +111,7 @@ test('indexes one event for everything that happened, where it happened', () => 
   expect(find('toolu_commit')).toMatchObject({ kind: 'command', directory: worktree, branch: null })
   expect(find('toolu_commit:commit:3c6c2a8')).toMatchObject({ kind: 'commit', commit_id: '3c6c2a8', branch: 'rdy-12-booking', title: 'Add booking', parent_id: sessionId + ':toolu_commit' })
   expect(find('toolu_quiet:commit:48cf72b')).toMatchObject({ kind: 'commit', commit_id: '48cf72b', title: 'Tidy the schema (v2)', branch: 'main', directory: root })
-  expect(find('toolu_amend:commit:unprinted')).toMatchObject({ kind: 'commit', commit_id: null, title: 'Commit (message not on the command line)' })
+  expect(find('toolu_amend:commit:unprinted')).toMatchObject({ kind: 'commit', commit_id: null, title: 'Amend the previous commit' })
   expect(find('pull-request:https://example.invalid/acme/app/pull/7')).toMatchObject({ kind: 'pull_request', title: 'acme/app#7' })
 
   // F04: the question and the answer chosen.
@@ -304,7 +304,6 @@ test('indexes a forked session\'s inherited history once, under the session it c
   const { data, host, identity, request, transcriptPath } = fixture()
   const fork = '1a2b3c4d-0000-4000-8000-00000000f02c'
   const orphan = '1a2b3c4d-0000-4000-8000-0000000002fa'
-  const inherited = readFileSync(transcriptPath, 'utf8')
   const own = (uuid: string, id: string, session: string) => jsonl([
     { ...use(uuid, id, 'Bash', { command: 'echo forked' }), sessionId: session },
     { ...result(uuid + 'r', id, { stdout: 'forked', stderr: '', interrupted: false }), sessionId: session },

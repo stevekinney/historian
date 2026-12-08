@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { openArchive } from '../source/archive'
-import { archiveFilename } from '../source/archive-storage'
+import { archiveFilename, isBusy } from '../source/archive-storage'
 import { resolveProject } from '../source/project-identity'
 
 test('first-open WAL initialization survives a competing SQLite reader', async () => {
@@ -144,4 +144,16 @@ test('concurrent checkout and worktree writers share one durable queue while an 
   } finally {
     rmSync(fixture, { force: true, recursive: true })
   }
+})
+
+test('every busy condition counts as busy, as Bun and Node each report it', () => {
+  const failure = (fields: object) => Object.assign(new Error('database is locked'), fields)
+  // Three processes creating one new archive: Bun reports the lock held for log recovery under its own name.
+  expect(isBusy(failure({ code: 'SQLITE_BUSY_RECOVERY', errno: 261 }))).toBe(true)
+  expect(isBusy(failure({ code: 'SQLITE_BUSY', errno: 5 }))).toBe(true)
+  expect(isBusy(failure({ code: 'ERR_SQLITE_ERROR', errcode: 261 }))).toBe(true)
+  expect(isBusy(failure({ code: 'ERR_SQLITE_ERROR', errcode: 5 }))).toBe(true)
+  expect(isBusy(failure({ code: 'SQLITE_CONSTRAINT', errno: 19 }))).toBe(false)
+  expect(isBusy(failure({ code: 'ERR_SQLITE_ERROR', errcode: 1 }))).toBe(false)
+  expect(isBusy('database is locked')).toBe(false)
 })
