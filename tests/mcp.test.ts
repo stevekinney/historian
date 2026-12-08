@@ -22,13 +22,14 @@ type StdioFixture = {
   call: (tool: z.infer<typeof operation>, args: Record<string, unknown>, token?: string) => ReturnType<Client['callTool']>
 }
 
-async function withStdio(check: (fixture: StdioFixture) => Promise<void>) {
+async function withStdio(check: (fixture: StdioFixture) => Promise<void>, prepare?: (project: string) => void) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'historian-mcp-')))
   const project = join(directory, 'project')
   const foreignProject = join(directory, 'foreign')
   const data = join(directory, 'archive')
   mkdirSync(project)
   mkdirSync(foreignProject)
+  prepare?.(project)
   const archive = openArchive(data, resolveProject(project))
   const foreign = openArchive(data, resolveProject(foreignProject))
   const client = new Client({ name: 'historian-test', version: '1' })
@@ -159,6 +160,23 @@ test('a binding in another archive is refused unless its own project resolves to
     }
     expect(archive.history()).toEqual([])
     expect(foreign.history()).toEqual([])
+  }))
+
+test('a note bound to a folder inside the launch repository is recorded for that folder', () =>
+  withStdio(async ({ project, archive, call }) => {
+    const folder = join(project, 'packages', 'application')
+    expect(resolveProject(folder).archiveId).toBe(resolveProject(project).archiveId)
+    // The Mod binds from the folder the session is in, as the companion's bind command does.
+    const nested = openArchive(join(project, '..', 'archive'), resolveProject(folder))
+    const token = nested.bind({ projectRoot: folder, sessionId: 'session', toolUseId: randomUUID(), operation: 'record_note' })
+    nested.close()
+    const receipt = z.object({ id: z.uuid(), projectRoot: z.string() })
+      .parse((await call('record_note', { text: 'Recorded inside the launch repository.' }, token)).structuredContent)
+    expect(receipt.projectRoot).toBe(folder)
+    expect(archive.history().map(row => row.receipt.id)).toEqual([receipt.id])
+  }, project => {
+    mkdirSync(join(project, 'packages', 'application'), { recursive: true })
+    expect(Bun.spawnSync(['git', 'init', '--quiet', project]).exitCode).toBe(0)
   }))
 
 test('a note bound to a folder inside another repository is recorded in that repository', () =>

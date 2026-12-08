@@ -88,7 +88,20 @@ export async function serveHistorian(dataDirectory: string, profile: 'owner' | '
         return null
       }
     }
-    if (issued(launch.archiveId)) return launch
+    // The project the binding names must still resolve to the archive it was found in.
+    const named = (archiveId: string, projectRoot: string) => {
+      let identity: ReturnType<typeof resolveProject> | undefined
+      try {
+        identity = resolveProject(projectRoot, dataDirectory)
+      } catch {
+        // A binding whose project cannot be resolved is refused below.
+      }
+      if (identity?.archiveId !== archiveId || identity.projectRoot !== projectRoot) throw new ArchiveError('historian_context_unavailable')
+      return identity
+    }
+    // A move within the launch repository keeps the archive and changes only the folder.
+    const local = issued(launch.archiveId)
+    if (local) return local.project_root === launch.projectRoot ? launch : named(launch.archiveId, local.project_root)
     let archives: string[]
     try {
       archives = readdirSync(join(dataDirectory, 'projects'))
@@ -98,16 +111,7 @@ export async function serveHistorian(dataDirectory: string, profile: 'owner' | '
     for (const archiveId of archives) {
       if (archiveId === launch.archiveId || !/^[\da-f]{64}$/.test(archiveId)) continue
       const binding = issued(archiveId)
-      if (!binding) continue
-      // The project the binding names must still resolve to the archive it was found in.
-      let identity: ReturnType<typeof resolveProject> | undefined
-      try {
-        identity = resolveProject(binding.project_root, dataDirectory)
-      } catch {
-        // A binding whose project cannot be resolved is refused below.
-      }
-      if (identity?.archiveId !== archiveId || identity.projectRoot !== binding.project_root) throw new ArchiveError('historian_context_unavailable')
-      return identity
+      if (binding) return named(archiveId, binding.project_root)
     }
     // No archive issued it. The launch archive refuses it with the same error as any unknown binding.
     return launch
