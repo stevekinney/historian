@@ -14,7 +14,7 @@ import { capturedReceiptSchema, captureSettings, projectExcerpt, type CaptureSet
 import { archiveFilename, openArchiveDatabase, readCaptureSettings, writeCapture } from './archive-storage.ts'
 import { backfillSessions, initializePreservation, preservationStatus, purgePreservation } from './preserve.ts'
 import { coverageSummary, projectDirectories, relatedArchives, relatedRecords, sessionCoverage } from './coverage.ts'
-import { eventIndexStatus, getEvent, indexSessions, initializeEventIndex, searchEvents } from './event-index.ts'
+import { eventIndexStatus, getEvent, indexSessions, initializeEventIndex, resolveRepositories, searchEvents } from './event-index.ts'
 import { cleanReview, experimentHistoryInput, initializeProcessReviews, listProcessExperiments, processLedger, type ProcessAction, type ProcessReviewInput } from './process-review.ts'
 
 export const operation = z.enum(['record_note', 'save_image', 'search_history', 'get_history', 'generate_artifact', 'record_process_review', 'list_process_experiments', 'get_usage', 'search_events', 'get_event', 'record_decisions'])
@@ -260,6 +260,8 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         }
         database.run('DELETE FROM bindings WHERE token = ?', [token ?? ''])
       })
+      // A note may sit in a checkout no session ran in, so each one's repository is named before notes are narrowed by it.
+      if (selection.repository && recordKinds.some(kind => kind === selection.kind)) resolveRepositories(database)
       // Reading a long history takes time. A read transaction gives one consistent view without holding the write
       // lock, so sessions that are recording are never kept waiting by an export.
       const snapshot = database.transaction(() => {

@@ -267,10 +267,20 @@ test('a changed file is one file however it was reached, a failed edit changes n
     expect(guide.steps.find(step => step.request === 'Patch it once more.')?.files.map(file => file.path).sort()).toEqual(['docs/notes.md', 'src/item.ts'])
     expect(guide.steps.filter(step => step.request.startsWith('Try the other file')).flatMap(step => step.files)).toEqual([])
 
+    // A second note is recorded in a linked worktree where no session ever ran.
+    const quiet = join(directory, 'quiet')
+    git('worktree', 'add', '-q', '-b', 'quiet-branch', quiet)
+    const elsewhere = openArchive(join(directory, 'archive'), resolveProject(quiet))
+    try {
+      elsewhere.record('record_note', elsewhere.bind({ projectRoot, sessionId: 'reader', toolUseId: crypto.randomUUID(), operation: 'record_note' }), 'Recorded where nothing else happened.')
+    } finally {
+      elsewhere.close()
+    }
     const notes = (selection: Record<string, unknown>) => publish({ kind: 'timeline', ...selection }).milestones.filter(milestone => milestone.type === 'note').length
-    expect(notes({})).toBe(1)
-    expect(notes({ repository: projectRoot })).toBe(1)
+    expect(notes({})).toBe(2)
+    expect(notes({ repository: projectRoot })).toBe(2)
     expect(notes({ branch: 'trunk' })).toBe(1)
+    expect(notes({ branch: 'quiet-branch' })).toBe(1)
     expect(notes({ branch: 'another-branch' })).toBe(0)
     expect(notes({ repository: join(directory, 'another-repository') })).toBe(0)
     // The selection is published, so a repository under the home directory is shortened like every other path.

@@ -338,10 +338,12 @@ test('indexes a forked session\'s inherited history once, under the session it c
   }
   indexSessions(database, data, identity.archiveId)
   const events = readEvents(database)
-  expect(events.filter(event => event.session_id === sessionId)).toHaveLength(22)
+  // The fork received the result of a call its parent made, so the commit that result shows is the parent's too.
+  expect(events.filter(event => event.session_id === sessionId)).toHaveLength(23)
   expect(events.find(event => event.id === sessionId + ':toolu_unfinished')).toMatchObject({ outcome: 'success' })
-  expect(events.filter(event => event.session_id === fork).map(event => [event.kind, event.source_id, event.commit_id, event.parent_id]))
-    .toEqual([['commit', 'toolu_unfinished', 'abc1234', sessionId + ':toolu_unfinished'], ['command', 'toolu_fork', null, null]])
+  expect(events.filter(event => event.kind === 'commit' && event.source_id === 'toolu_unfinished').map(event => [event.session_id, event.commit_id, event.parent_id]))
+    .toEqual([[sessionId, 'abc1234', sessionId + ':toolu_unfinished']])
+  expect(events.filter(event => event.session_id === fork).map(event => [event.kind, event.source_id])).toEqual([['command', 'toolu_fork']])
   expect(events.filter(event => event.session_id === orphan).map(event => event.source_id)).toEqual(['toolu_lost_parent', 'toolu_orphan'])
   expect(new Set(events.map(event => event.source_id + event.kind)).size).toBe(events.length)
   expect(events.filter(event => event.outcome === 'pending').map(event => event.source_id)).toEqual(['toolu_lost_parent'])
@@ -386,7 +388,8 @@ test('applies a result to its call when the fork that received it is read before
   indexSessions(database, data, identity.archiveId)
   const events = readEvents(database)
   expect(events.find(event => event.id === sessionId + ':toolu_unfinished')).toMatchObject({ outcome: 'success' })
-  expect(events.filter(event => event.kind === 'commit' && event.source_id === 'toolu_unfinished').map(event => event.commit_id)).toEqual(['abc1234'])
+  // The commit belongs to the session whose call made it, like the call's own event.
+  expect(events.filter(event => event.kind === 'commit' && event.source_id === 'toolu_unfinished').map(event => [event.commit_id, event.session_id, event.source_file])).toEqual([['abc1234', sessionId, 'transcript.jsonl']])
   const first = readEvents(database)
   indexSessions(database, data, identity.archiveId, { rebuild: true })
   expect(readEvents(database)).toEqual(first)
@@ -421,13 +424,15 @@ test('reads a Codex file from where it stopped, keeps same-moment messages apart
     { timestamp: stamp(), type: 'session_meta', payload: { id: 'codex-session', cwd: '/work/first' } },
     { timestamp: stamp(), type: 'turn_context', payload: { cwd: '/work/second' } },
     // Two messages with no ID and no ordinal, written in the same millisecond.
-    message('user', 'First of two.'), message('assistant', 'Second of two.'),
+    message('user', 'First of two.'), message('assistant', 'Second of two.'), message('user', 'Third, on the fifth line.'),
   ]))
   // The parent's first three records are copied into the agent's file before its own work.
   writeFileSync(child, jsonl([
     { timestamp: stamp(), type: 'session_meta', payload: { id: 'codex-child', cwd: '/work/second', subagent_history_start_ordinal: 3 } },
     message('user', 'Inherited from the parent.', { ordinal: 1 }), message('assistant', 'Also inherited.', { ordinal: 2 }),
     message('user', 'The agent\'s own instruction.', { ordinal: 3 }),
+    // No ID and no ordinal, on the same line number as a message in the parent's file.
+    message('assistant', 'The agent\'s reply, on its fifth line.'),
   ]))
   const identity = resolveProject(projectRoot, data)
   using database = openArchiveDatabase(data, identity.archiveId)
@@ -440,11 +445,11 @@ test('reads a Codex file from where it stopped, keeps same-moment messages apart
 
   const events = readEvents(database)
   expect(events.filter(event => event.source_file === 'transcript.jsonl').map(event => [event.kind, event.title, event.directory])).toEqual([
-    ['prompt', 'First of two.', '/work/second'], ['reply', 'Second of two.', '/work/second'],
+    ['prompt', 'First of two.', '/work/second'], ['reply', 'Second of two.', '/work/second'], ['prompt', 'Third, on the fifth line.', '/work/second'],
     // A line read in a later run still runs in the directory an earlier line named.
     ['command', 'bun test', '/work/second'],
   ])
-  expect(events.filter(event => event.source_file !== 'transcript.jsonl').map(event => event.title)).toEqual(['The agent\'s own instruction.'])
+  expect(events.filter(event => event.source_file !== 'transcript.jsonl').map(event => event.title)).toEqual(['The agent\'s own instruction.', 'The agent\'s reply, on its fifth line.'])
   indexSessions(database, data, identity.archiveId, { rebuild: true })
   expect(readEvents(database)).toEqual(events)
 })

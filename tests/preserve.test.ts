@@ -364,6 +364,18 @@ test('an agent file a hook named once is finished by a later run that does not n
   expect(preservedFile(database, data, identity.archiveId, 'codex:parent', 'agents/rollout-child.jsonl')).toEqual(readFileSync(child))
 })
 
+test('an agent file that is already gone does not stop the session\'s own transcript from being kept', () => {
+  const { data, host, transcriptPath, identity } = fixture()
+  using database = openArchiveDatabase(data, identity.archiveId)
+  const session = { sessionId: 'codex:parent', host: 'codex' as const, transcriptPath, agentTranscriptPaths: [join(host, 'rollout-moved.jsonl')] }
+  preserveSession(database, data, identity.archiveId, session)
+  expect(preservedFile(database, data, identity.archiveId, 'codex:parent', 'transcript.jsonl')).toEqual(readFileSync(transcriptPath))
+  // The file is copied if it appears later, because its path was recorded.
+  writeFileSync(join(host, 'rollout-moved.jsonl'), '{"type":"session_meta","payload":{"id":"moved"}}\n')
+  preserveSession(database, data, identity.archiveId, { ...session, agentTranscriptPaths: [] })
+  expect(preservedFile(database, data, identity.archiveId, 'codex:parent', 'agents/rollout-moved.jsonl')).toEqual(readFileSync(join(host, 'rollout-moved.jsonl')))
+})
+
 test('recopies a transcript whose opening changed, and a backfill catches a change no window covers', () => {
   const { data, host, transcriptPath, identity, request } = fixture()
   const line = (id: string, text: string) => JSON.stringify({ type: 'user', uuid: id, text }) + '\n'

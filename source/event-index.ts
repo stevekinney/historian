@@ -231,14 +231,15 @@ function claudeLine(line: Json, subagent: boolean): Parsed {
 }
 
 /** Turns one Codex session line into events. `state` carries the directory the latest turn context named. */
-function codexLine(line: Json, state: { cwd: string | null }, sequence: number): Parsed {
+function codexLine(line: Json, state: { cwd: string | null }, sequence: number, agent: string | null = null): Parsed {
   const drafts: Draft[] = []
   const updates: Update[] = []
   const payload = record(line.payload)
   const at = time(line.timestamp)
   const base = { occurred_at: at, tool: null, outcome: null, directory: state.cwd, branch: null, commit_id: null, parent_id: null, detail: null }
-  // A message with no ID of its own is named by its place in the file, which two messages never share.
-  const ordinal = typeof line.ordinal === 'number' || typeof line.ordinal === 'string' ? String(line.ordinal) : 'line-' + sequence
+  // A message with no ID of its own is named by its place in its file, which two messages never share. An agent's
+  // file is indexed under its parent's session, so the agent is part of the name.
+  const ordinal = (agent ? agent + ':' : '') + (typeof line.ordinal === 'number' || typeof line.ordinal === 'string' ? String(line.ordinal) : 'line-' + sequence)
   if (line.type === 'session_meta' || line.type === 'turn_context') {
     if (typeof payload.cwd === 'string') state.cwd = payload.cwd
   } else if (line.type === 'event_msg' && (payload.type === 'task_started' || payload.type === 'task_complete')) {
@@ -305,7 +306,8 @@ export function indexSessions(database: Database, dataDirectory: string, archive
     UPDATE events SET outcome = ?, body = coalesce(?, body),
       detail = json_patch(coalesce(detail, '{}'), ?)
     WHERE id = ?`)
-  const callOf = database.query<{ id: string }, [string]>(`SELECT id FROM events WHERE source_id = ? AND kind != 'commit' LIMIT 1`)
+  const callOf = database.query<{ id: string; session_id: string; source_file: string; sequence: number }, [string]>(
+    `SELECT id, session_id, source_file, sequence FROM events WHERE source_id = ? AND kind != 'commit' LIMIT 1`)
   const commandOf = database.query<{ kind: string; body: string; directory: string | null; branch: string | null; occurred_at: number }, [string]>(
     'SELECT kind, body, directory, branch, occurred_at FROM events WHERE id = ?')
   const holds = database.query<{ held: number }, [string, string, string]>(
@@ -322,11 +324,14 @@ export function indexSessions(database: Database, dataDirectory: string, archive
     const output = update.output.length > outputLimit ? update.output.slice(0, outputLimit) : update.output
     const patch = JSON.stringify({ ...update.extra, output, outputLength: update.output.length })
     let id = file.session_id + ':' + update.key
+    // What the result produces belongs where its call does: the same session, the same file, the same place in it.
+    let owner = { session_id: file.session_id, source_file: file.relative_path, sequence }
     if (!complete.run(update.outcome, update.body ?? null, patch, id).changes) {
       // A fork can receive the result of a call its parent made, and that call's event belongs to the parent.
-      const inherited = callOf.get(update.key)?.id
+      const inherited = callOf.get(update.key)
       if (!inherited) return false
-      id = inherited
+      id = inherited.id
+      owner = inherited
       complete.run(update.outcome, update.body ?? null, patch, id)
     }
     if (update.outcome !== 'success' || committed) return true
@@ -336,7 +341,7 @@ export function indexSessions(database: Database, dataDirectory: string, archive
     if (!command || subject === undefined) return true
     const escaped = subject.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     const commit = subject ? new RegExp('^([0-9a-f]{7,40}) ' + escaped, 'm').exec(update.output)?.[1] ?? null : null
-    const result = insert.run(id + ':commit:' + (commit ?? 'unprinted'), file.session_id, file.relative_path, update.key, sequence, command.occurred_at,
+    const result = insert.run(id + ':commit:' + (commit ?? 'unprinted'), owner.session_id, owner.source_file, update.key, owner.sequence, command.occurred_at,
       'commit', 'tool', agent, 'git', 'success', command.directory, command.branch, commit, id, short(subject) || (/\s--amend\b/.test(command.body) ? 'Amend the previous commit' : 'Commit (message not on the command line)'),
       subject, null)
     summary.events += Number(result.changes)
@@ -377,7 +382,7 @@ export function indexSessions(database: Database, dataDirectory: string, archive
           const boundary = record(line.payload).subagent_history_start_ordinal
           if (typeof boundary === 'number' && Number.isInteger(boundary) && boundary > 0) state.inherited = boundary
         }
-        const parsed = file.host === 'codex' ? codexLine(line, state, sequence) : claudeLine(line, agent !== null)
+        const parsed = file.host === 'codex' ? codexLine(line, state, sequence, agent) : claudeLine(line, agent !== null)
         // Codex copies its parent's records into an agent's file before this line. They set the directory and emit nothing.
         if (file.host === 'codex' && sequence <= state.inherited) continue
         for (const draft of parsed.drafts) {
@@ -424,11 +429,17 @@ export function eventIndexStatus(database: Database) {
   `).get() ?? { events: 0, failures: 0, files: 0 }
 }
 
-/** Names the repository of each directory events ran in, asking Git once per directory that still exists. */
-function resolveRepositories(database: Database, batch = 400) {
+/**
+ * Names the repository of each directory events ran in, asking Git once per directory that still exists. A note
+ * is recorded in a checkout too, which may be one no event ran in, so those checkouts are named the same way.
+ */
+export function resolveRepositories(database: Database, batch = 400) {
+  initializeEventIndex(database)
   const pending = database.query<{ directory: string }, [number]>(`
-    SELECT DISTINCT directory FROM events
-    WHERE directory IS NOT NULL AND directory NOT IN (SELECT directory FROM event_directories) LIMIT ?
+    SELECT directory FROM (
+      SELECT directory FROM events
+      UNION SELECT json_extract(result, '$.worktreeRoot') FROM observations
+    ) WHERE directory IS NOT NULL AND directory NOT IN (SELECT directory FROM event_directories) LIMIT ?
   `)
   const save = database.prepare('INSERT OR IGNORE INTO event_directories VALUES (?, ?, ?)')
   // Every directory read is recorded, with a repository or without one, so each round leaves fewer and the loop ends.

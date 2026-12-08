@@ -91,6 +91,8 @@ function readRange(path: string, start: number, end: number) {
  * transcript replaces its opening lines, so the opening window catches a rewrite the closing one would miss.
  */
 function fingerprint(path: string, offset: number) {
+  // Nothing read yet is the same for every file, and is known without opening one that may not be there.
+  if (!offset) return createHash('sha256').digest('hex')
   return createHash('sha256').update(readRange(path, 0, Math.min(fingerprintBytes, offset)))
     .update(readRange(path, Math.max(0, offset - fingerprintBytes), offset)).digest('hex')
 }
