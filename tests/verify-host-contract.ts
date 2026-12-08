@@ -336,7 +336,7 @@ try {
   assert.equal(afterSwitch.length, beforeSwitch + 2)
   const switchedHistory = history.parse(JSON.parse(run([companion, 'manage', 'history'], projectB)))
   assert.deepEqual(switchedHistory.map(row => row.receipt.id).sort(), [independent.receipt.id, switched.receipt.id].sort())
-  console.log('User-requested model note provenance, user install, second project, and /cd isolation verified')
+  console.log('User-requested model note provenance, user install, second project, and a note after /cd recorded in the second project verified')
 
   const before = readReceipts().length
   await withSession(projectA, ['--settings', '{"disableAllHooks":true}'], async send => {

@@ -143,6 +143,30 @@ test('a note bound to the project a session moved into is recorded there, by a s
       .toMatchObject({ matches: [] })
   }))
 
+test('a binding in another archive is refused unless its own project resolves to that archive', () =>
+  withStdio(async ({ project, archive, foreign, call, binding }) => {
+    const data = join(project, '..', 'archive')
+    const foreignArchive = archiveFilename(data, resolveProject(join(project, '..', 'foreign')).archiveId)
+    const contexts = [
+      JSON.stringify({ worktreeRoot: project }),
+      JSON.stringify({ worktreeRoot: join(project, '..', 'removed') }),
+      JSON.stringify({ worktreeRoot: 'relative' }),
+      'not json',
+    ]
+    for (const context of contexts) {
+      const token = binding('record_note', true)
+      {
+        using database = new Database(foreignArchive)
+        database.run('UPDATE bindings SET context = ? WHERE token = ?', [context, token])
+      }
+      expect((await call('record_note', { text: 'Refused.' }, token)).structuredContent).toEqual({ code: 'historian_context_unavailable' })
+      using database = new Database(foreignArchive, { readonly: true })
+      expect(database.query('SELECT 1 FROM bindings WHERE token = ?').get(token)).not.toBeNull()
+    }
+    expect(archive.history()).toEqual([])
+    expect(foreign.history()).toEqual([])
+  }))
+
 test('an open Claude MCP connection retains evidence and accepts Codex writes after git init', () =>
   withStdio(async ({ project, archive, call }) => {
     const request = { text: 'An opening choice.', retryKey: 'opening-choice' }

@@ -100,8 +100,13 @@ export async function serveHistorian(dataDirectory: string, profile: 'owner' | '
       const binding = issued(archiveId)
       if (!binding) continue
       // The directory the binding names must still resolve to the archive it was found in.
-      const directory = z.object({ worktreeRoot: z.string().min(1) }).safeParse(JSON.parse(binding.context)).data?.worktreeRoot
-      const identity = directory && isAbsolute(directory) ? resolveProject(directory, dataDirectory) : undefined
+      let identity: ReturnType<typeof resolveProject> | undefined
+      try {
+        const directory = z.object({ worktreeRoot: z.string().min(1) }).parse(JSON.parse(binding.context)).worktreeRoot
+        if (isAbsolute(directory)) identity = resolveProject(directory, dataDirectory)
+      } catch {
+        // A binding whose project cannot be resolved is refused below.
+      }
       if (identity?.archiveId !== archiveId || identity.projectRoot !== binding.project_root) throw new ArchiveError('historian_context_unavailable')
       return identity
     }
