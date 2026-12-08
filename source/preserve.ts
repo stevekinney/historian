@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import {
   appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync,
-  rmSync, statSync, truncateSync, unlinkSync, writeFileSync,
+  renameSync, rmSync, statSync, truncateSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
@@ -25,7 +25,13 @@ export const preserveRequest = z.object({
   agentTranscriptPaths: z.array(z.string().min(1).max(4096).refine(isAbsolute)).max(256).optional(),
 })
 export type PreserveRequest = z.infer<typeof preserveRequest>
-export type PreserveOptions = { budgetBytes?: number; catchUp?: boolean; now?: number }
+export type PreserveOptions = {
+  budgetBytes?: number; catchUp?: boolean; now?: number
+  /** Compares every stored byte with its source before extending a file, which reads both whole. For runs with no time limit. */
+  verify?: boolean
+  /** Runs after a file's bytes are stored and before its row is written, so a test can interleave a purge. */
+  beforeCommit?: () => void
+}
 export type PreserveResult = { files: number; bytes: number; complete: boolean; paused?: true; busy?: true }
 
 type Row = {
@@ -79,8 +85,30 @@ function readRange(path: string, start: number, end: number) {
   }
 }
 
+/**
+ * Identifies the first `offset` bytes of a file by their opening and closing windows. A host that rewrites a
+ * transcript replaces its opening lines, so the opening window catches a rewrite the closing one would miss.
+ */
 function fingerprint(path: string, offset: number) {
-  return createHash('sha256').update(readRange(path, Math.max(0, offset - fingerprintBytes), offset)).digest('hex')
+  return createHash('sha256').update(readRange(path, 0, Math.min(fingerprintBytes, offset)))
+    .update(readRange(path, Math.max(0, offset - fingerprintBytes), offset)).digest('hex')
+}
+
+/** Says whether the stored copy holds exactly the first `bytes` of the source. */
+function storedMatches(source: string, stored: string, bytes: number, storedBytes: number) {
+  const copy = createHash('sha256')
+  try {
+    copy.update(gunzipSync(readRange(stored, 0, storedBytes)))
+  } catch {
+    return false
+  }
+  const original = createHash('sha256')
+  for (let offset = 0; offset < bytes; offset += chunkBytes) original.update(readRange(source, offset, Math.min(bytes, offset + chunkBytes)))
+  return copy.digest('hex') === original.digest('hex')
+}
+
+function tableExists(database: Database, name: string) {
+  return Boolean(database.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name))
 }
 
 /** Lists the regular files of a session folder, never following a link out of it. */
@@ -178,9 +206,10 @@ export function preserveSession(
       result.complete = false
       break
     }
-    const outcome = preserveOne(database, dataDirectory, archiveId, session, budget - result.bytes, now)
+    const outcome = preserveOne(database, dataDirectory, archiveId, session, budget - result.bytes, now, options)
     result.files += outcome.files
     result.bytes += outcome.bytes
+    if (outcome.paused) return { ...result, complete: false, paused: true }
     if (!outcome.complete) result.complete = false
     if (outcome.busy && session === request) result.busy = true
   }
@@ -189,6 +218,7 @@ export function preserveSession(
 
 function preserveOne(
   database: Database, dataDirectory: string, archiveId: string, request: PreserveRequest, budget: number, now: number,
+  options: PreserveOptions = {},
 ): PreserveResult {
   const lock = join(transcriptsDirectory(dataDirectory, archiveId), request.sessionId.replaceAll(':', '-'), '.lock')
   const mainFile = lstatSync(request.transcriptPath, { throwIfNoEntry: false })
@@ -196,8 +226,31 @@ function preserveOne(
   if (!acquire(lock, now)) return { files: 0, bytes: 0, complete: false, busy: true }
   const result: PreserveResult = { files: 0, bytes: 0, complete: true }
   const read = database.query<Row, [string, string]>('SELECT * FROM preserved_files WHERE session_id = ? AND relative_path = ?')
+  const write = `
+    INSERT INTO preserved_files VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (session_id, relative_path) DO UPDATE SET
+      host = excluded.host, source_path = excluded.source_path, source_bytes = excluded.source_bytes,
+      stored_bytes = excluded.stored_bytes, tail_sha256 = excluded.tail_sha256,
+      source_modified_at = excluded.source_modified_at, complete = excluded.complete, updated_at = excluded.updated_at`
+  // A purge removes this session's folder, lock included, and leaves the archive paused. Either one ends this run.
+  const purged = () => isPaused(database) || !existsSync(lock)
   try {
-    for (const { relative, source } of requestFiles(request)) {
+    const files = requestFiles(request)
+    // A hook names an agent's file once, when the agent stops. Its path is recorded before any byte is copied,
+    // so a later run finishes a copy the first one had no room for.
+    for (const { relative, source } of files) {
+      if (!relative.startsWith('agents/') || read.get(request.sessionId, relative)) continue
+      database.transaction(() => {
+        if (!isPaused(database)) database.run(write, [request.sessionId, relative, request.host, source, 0, 0, fingerprint(source, 0), 0, 0, now])
+      })
+    }
+    const recorded = database.query<{ relative_path: string; source_path: string }, [string]>(
+      "SELECT relative_path, source_path FROM preserved_files WHERE session_id = ? AND relative_path LIKE 'agents/%' ORDER BY relative_path",
+    ).all(request.sessionId)
+    for (const agent of recorded) {
+      if (!files.some(file => file.relative === agent.relative_path)) files.push({ relative: agent.relative_path, source: agent.source_path })
+    }
+    for (const { relative, source } of files) {
       if (result.bytes >= budget) {
         result.complete = false
         break
@@ -205,36 +258,65 @@ function preserveOne(
       const file = lstatSync(source, { throwIfNoEntry: false })
       if (!file?.isFile()) continue
       const row = read.get(request.sessionId, relative)
-      if (row?.complete && row.source_bytes === file.size && row.source_modified_at === file.mtimeMs) continue
+      if (row?.complete && row.source_bytes === file.size && row.source_modified_at === file.mtimeMs && !options.verify) continue
       const stored = storedPath(dataDirectory, archiveId, request.sessionId, relative)
       // A complete file other than an append-only transcript changed in place, so its stored prefix proves nothing.
+      // A stored file shorter than the ledger says lost bytes, and extending it would pad it with zeros.
       const extend = row !== null && file.size >= row.source_bytes && (!row.complete || relative.endsWith('.jsonl')) &&
-        existsSync(stored) && fingerprint(source, row.source_bytes) === row.tail_sha256
+        (lstatSync(stored, { throwIfNoEntry: false })?.size ?? -1) >= row.stored_bytes &&
+        fingerprint(source, row.source_bytes) === row.tail_sha256 &&
+        (!options.verify || storedMatches(source, stored, row.source_bytes, row.stored_bytes))
+      if (extend && row.complete && row.source_bytes === file.size) continue
       let offset = extend ? row.source_bytes : 0
       let storedBytes = extend ? row.stored_bytes : 0
-      mkdirSync(dirname(stored), { recursive: true, mode: 0o700 })
-      // Bytes past the acknowledged length came from a process that died before recording them.
-      if (existsSync(stored)) truncateSync(stored, storedBytes)
-      else writeFileSync(stored, '', { mode: 0o600 })
       let copied = 0
-      while (offset < file.size && result.bytes + copied < budget) {
-        const chunk = readRange(source, offset, Math.min(file.size, offset + chunkBytes))
-        if (!chunk.length) break
-        const compressed = gzipSync(chunk)
-        appendFileSync(stored, compressed)
-        offset += chunk.length
-        storedBytes += compressed.length
-        copied += chunk.length
+      let stopped = false
+      // A copy from the start is written beside the stored file and takes its place only when its row is written,
+      // so an interrupted one never costs the bytes already held.
+      const target = extend ? stored : stored + '.partial'
+      try {
+        mkdirSync(dirname(stored), { recursive: true, mode: 0o700 })
+        // Bytes past the acknowledged length came from a process that died before recording them.
+        if (extend) truncateSync(stored, storedBytes)
+        else writeFileSync(target, '', { mode: 0o600 })
+        while (offset < file.size && result.bytes + copied < budget) {
+          if (purged()) {
+            stopped = true
+            break
+          }
+          const chunk = readRange(source, offset, Math.min(file.size, offset + chunkBytes))
+          if (!chunk.length) break
+          const compressed = gzipSync(chunk)
+          appendFileSync(target, compressed)
+          offset += chunk.length
+          storedBytes += compressed.length
+          copied += chunk.length
+        }
+      } catch (error) {
+        // The folder was removed under this run.
+        if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
+        stopped = true
       }
+      options.beforeCommit?.()
       const complete = offset >= file.size
-      database.run(`
-        INSERT INTO preserved_files VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (session_id, relative_path) DO UPDATE SET
-          host = excluded.host, source_path = excluded.source_path, source_bytes = excluded.source_bytes,
-          stored_bytes = excluded.stored_bytes, tail_sha256 = excluded.tail_sha256,
-          source_modified_at = excluded.source_modified_at, complete = excluded.complete, updated_at = excluded.updated_at
-      `, [request.sessionId, relative, request.host, source, offset, storedBytes, fingerprint(source, offset),
-        file.mtimeMs, complete ? 1 : 0, now])
+      const committed = !stopped && database.transaction(() => {
+        if (purged()) return false
+        // A file copied again from its start no longer matches what was read from the earlier copy.
+        if (!extend && row && tableExists(database, 'indexed_files')) {
+          database.run('DELETE FROM events WHERE session_id = ? AND source_file = ?', [request.sessionId, relative])
+          database.run('DELETE FROM indexed_files WHERE session_id = ? AND relative_path = ?', [request.sessionId, relative])
+        }
+        if (!extend) renameSync(target, stored)
+        database.run(write, [request.sessionId, relative, request.host, source, offset, storedBytes, fingerprint(source, offset), file.mtimeMs, complete ? 1 : 0, now])
+        return true
+      })
+      if (!committed) {
+        // A purge took the folder: nothing this run stored may outlive it. A pause keeps what was acknowledged before.
+        if (!existsSync(lock)) rmSync(stored, { force: true })
+        else if (extend && existsSync(stored)) truncateSync(stored, row.stored_bytes)
+        if (!extend) rmSync(target, { force: true })
+        return { ...result, complete: false, paused: true }
+      }
       result.files++
       result.bytes += copied
       if (!complete) {
@@ -274,13 +356,14 @@ function codexFile(path: string): CodexFile | undefined {
     const end = line.indexOf(0x0a)
     const meta = z.object({
       type: z.literal('session_meta'),
-      payload: z.object({ id: z.string().min(1), cwd: z.string().optional(), source: z.unknown().optional() }),
+      payload: z.object({ id: z.string().min(1), cwd: z.string().optional(), parent_thread_id: z.string().min(1).nullish(), source: z.unknown().optional() }),
     }).parse(JSON.parse(line.subarray(0, end < 0 ? line.length : end).toString('utf8')))
     const spawned = z.object({ subagent: z.object({ thread_spawn: z.object({ parent_thread_id: z.string().min(1) }) }) })
       .safeParse(meta.payload.source)
     return {
       path, bytes, id: meta.payload.id, directory: meta.payload.cwd ?? null,
-      parent: spawned.success ? spawned.data.subagent.thread_spawn.parent_thread_id : null,
+      // Codex has named the parent in either place; the usage reader gives the top-level field the same precedence.
+      parent: meta.payload.parent_thread_id ?? (spawned.success ? spawned.data.subagent.thread_spawn.parent_thread_id : null),
     }
   } catch {
     return undefined
@@ -376,7 +459,7 @@ export function backfillSessions(
     for (const pending of requests) {
       const request = preserveRequest.safeParse(typeof pending === 'function' ? pending() : pending)
       if (!request.success) continue
-      const result = preserveSession(database, dataDirectory, archiveId, request.data)
+      const result = preserveSession(database, dataDirectory, archiveId, request.data, { verify: true })
       if (result.paused) return { ...summary, paused: true }
       summary.sessions++
       summary.files += result.files

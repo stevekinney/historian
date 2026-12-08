@@ -57,9 +57,12 @@ export const register: Register = (on) => {
       if (!unpreserved) return
       unpreserved = false
       void preserve(
-      async () => ({ sessionId: await $.session.id(), projectRoot: await $.session.root(), transcriptPath: (await $.session.info()).transcriptPath }),
-      input => $.process.run([$.plugin.root + '/dist/historian', 'preserve'], { stdin: input, timeoutMs: 20_000 }), false, 268_435_456,
-    )
+        async () => ({ sessionId: await $.session.id(), projectRoot: await $.session.root(), transcriptPath: (await $.session.info()).transcriptPath }),
+        input => $.process.run([$.plugin.root + '/dist/historian', 'preserve'], { stdin: input, timeoutMs: 20_000 }), false, 268_435_456,
+      ).then(started => {
+        // A call already running may have read the transcript before the latest turn, so the next tick asks again.
+        if (!started) unpreserved = true
+      })
     })
     if (origin) {
       knownSessions.add(origin.sessionId)
