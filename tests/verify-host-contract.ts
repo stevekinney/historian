@@ -314,7 +314,7 @@ try {
   } finally {
     clearInterval(signalRequest)
   }
-  assert.equal([...new Bun.Glob(`projects/*/${switchSession}.jsonl`).scanSync({ cwd: configuration })].length > 0, true,
+  assert([...new Bun.Glob(`projects/*/${switchSession}.jsonl`).scanSync({ cwd: configuration })].length > 0,
     'The interactive session wrote no transcript file')
   const afterSwitch = readReceipts()
   const recorded = afterSwitch.filter(candidate => candidate.receipt.sessionId === switchSession)
