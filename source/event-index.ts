@@ -437,14 +437,17 @@ function resolveRepositories(database: Database, batch = 400) {
     const resolved = unresolved.map(({ directory }) => {
       let path = directory.startsWith('~') ? join(homedir(), directory.slice(1)) : directory
       // A removed worktree often sat inside its repository, so ask from the nearest folder that still exists.
+      const present = existsSync(path)
       while (isAbsolute(path) && path !== dirname(path) && !existsSync(path)) path = dirname(path)
       if (!isAbsolute(path) || !existsSync(path)) return { directory, repository: null, root: null }
       const git = spawnSync('git', ['--no-optional-locks', '-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'], {
         encoding: 'utf8', timeout: 2000, env: { ...process.env, LC_ALL: 'C' },
       })
-      const [common = '', top = ''] = git.status === 0 ? git.stdout.trim().split('\n') : []
+      // Inside a repository's own metadata there is no checkout, and Git still names the repository before it fails.
+      const [common = '', top = ''] = (git.stdout ?? '').trim().split('\n').filter(line => isAbsolute(line))
       // Linked worktrees share one common directory, so they resolve to the repository they belong to.
-      return { directory, repository: common ? common.endsWith('/.git') ? dirname(common) : common : null, root: checkoutRoot(directory, path, top) }
+      // A folder that is gone was asked from one above it, which says where its repository is and not where it sat.
+      return { directory, repository: common ? common.endsWith('/.git') ? dirname(common) : common : null, root: present && git.status === 0 ? checkoutRoot(directory, path, top) : null }
     })
     database.transaction(() => {
       for (const { directory, repository, root } of resolved) save.run(directory, repository, root)
@@ -467,7 +470,6 @@ function checkoutRoot(directory: string, path: string, top: string) {
     return null
   }
   if (!inside) return directory
-  // A folder that no longer exists was asked from one above it, which says nothing about where it sat.
   return !inside.startsWith('..') && !isAbsolute(inside) && directory.endsWith('/' + inside) ? directory.slice(0, -inside.length - 1) : null
 }
 

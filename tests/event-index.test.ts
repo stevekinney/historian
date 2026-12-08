@@ -286,17 +286,23 @@ test('names the repository an event ran in, across linked worktrees, and remembe
     use('w2', 'toolu_linked', 'Bash', { command: 'ls' }, linked),
     use('w3', 'toolu_plain', 'Bash', { command: 'ls' }, plain),
     use('w4', 'toolu_gone', 'Bash', { command: 'ls' }, join(projectRoot, 'gone')),
+    use('w5', 'toolu_removed', 'Bash', { command: 'ls' }, join(repository, 'removed')),
+    use('w6', 'toolu_metadata', 'Bash', { command: 'ls' }, join(repository, '.git')),
   ]))
   const identity = resolveProject(projectRoot, data)
   using database = openArchiveDatabase(data, identity.archiveId)
   preserveSession(database, data, identity.archiveId, { sessionId, host: 'claude', transcriptPath })
   indexSessions(database, data, identity.archiveId)
   const where = () => Object.fromEntries(searchEvents(database, { kind: 'command' }).matches.map(match => [match.id.split(':').at(-1), match.repository]))
-  expect(where()).toEqual({ toolu_main: repository, toolu_linked: repository, toolu_plain: null, toolu_gone: null })
-  expect(searchEvents(database, { repository }).matches).toHaveLength(2)
+  expect(where()).toEqual({ toolu_main: repository, toolu_linked: repository, toolu_plain: null, toolu_gone: null, toolu_removed: repository, toolu_metadata: repository })
+  expect(searchEvents(database, { repository }).matches).toHaveLength(4)
   // Each directory keeps the root of its own checkout, so a file in a linked worktree can be named from that root.
   const roots = () => Object.fromEntries(database.query<{ directory: string; root: string | null }, []>('SELECT directory, root FROM event_directories').all().map(place => [place.directory, place.root]))
-  expect(roots()).toEqual({ [repository]: repository, [linked]: linked, [plain]: null, [join(projectRoot, 'gone')]: null })
+  // A folder that is gone, or one inside the repository's own metadata, has a repository and no root of its own.
+  expect(roots()).toEqual({
+    [repository]: repository, [linked]: linked, [plain]: null, [join(projectRoot, 'gone')]: null,
+    [join(repository, 'removed')]: null, [join(repository, '.git')]: null,
+  })
 
   // An index that recorded directories without their roots asks again, and keeps what it knew about each event.
   database.exec('DROP TABLE event_directories; CREATE TABLE event_directories (directory TEXT PRIMARY KEY, repository TEXT)')
