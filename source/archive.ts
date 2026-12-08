@@ -13,6 +13,7 @@ import { projectImage } from './project-image.ts'
 import { capturedReceiptSchema, captureSettings, projectExcerpt, type CaptureSettingsAction, type IncomingEvidence } from './capture-record.ts'
 import { archiveFilename, openArchiveDatabase, readCaptureSettings, writeCapture } from './archive-storage.ts'
 import { backfillSessions, initializePreservation, preservationStatus, purgePreservation } from './preserve.ts'
+import { coverageSummary, relatedArchives, relatedRecords, sessionCoverage } from './coverage.ts'
 import { eventIndexStatus, getEvent, indexSessions, initializeEventIndex, searchEvents } from './event-index.ts'
 import { cleanReview, experimentHistoryInput, initializeProcessReviews, listProcessExperiments, processLedger, type ProcessAction, type ProcessReviewInput } from './process-review.ts'
 
@@ -299,6 +300,28 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
       ).all().map(row => ({
         receipt: z.union([receiptSchema, capturedReceiptSchema]).parse(JSON.parse(row.result)), note: row.note,
       }))
+    },
+    /** Where each session's record stands: transcript copied, read into the index, or captured by hooks alone. */
+    sessions() {
+      return sessionCoverage(database)
+    },
+    /** What `status()` leaves out because it reads more: session coverage and the other archives for these project paths. */
+    reconciliation() {
+      return { coverage: coverageSummary(database), otherArchives: relatedArchives(database, dataDirectory, identity) }
+    },
+    /** This archive's history with the records only a related archive holds, oldest first. */
+    historyAcross() {
+      const parse = (result: string) => z.union([receiptSchema, capturedReceiptSchema]).safeParse(JSON.parse(result))
+      const related = relatedRecords(database, dataDirectory, identity)
+      const own = database.query<Observation & { recordedAt: number }, []>(
+        'SELECT result, note, recorded_at AS recordedAt FROM observations ORDER BY recorded_at, rowid',
+      ).all().map(row => ({ archiveId: identity.archiveId, ...row }))
+      const history = [...own, ...related.records].sort((left, right) => left.recordedAt - right.recordedAt).map(row => {
+        const receipt = parse(row.result)
+        // An older archive can hold a record this version no longer reads. It is passed through as stored.
+        return { archiveId: row.archiveId, receipt: receipt.success ? receipt.data : JSON.parse(row.result) as unknown, note: row.note }
+      })
+      return { archives: [{ archiveId: identity.archiveId, observations: own.length }, ...related.archives], history }
     },
     /** Records the decisions a reader's session found, each quoting its evidence. */
     decide(token: string | undefined, input: unknown, now = Date.now()) {

@@ -298,3 +298,113 @@ test('local archive management requires the matching ID and persists purge', () 
   expect(manage('purge', receipt.archiveId).exitCode).toBe(0)
   expect(archive.status()).toMatchObject({ paused: true, observations: 0 })
 })
+
+test('reports per session whether the transcript is copied and indexed, and which captured sessions have none', () => {
+  const transcripts = join(fixture, 'host-store')
+  mkdirSync(join(transcripts, 'whole', 'tool-results'), { recursive: true })
+  writeFileSync(join(transcripts, 'whole.jsonl'), '{"type":"user","uuid":"m1","message":{"role":"user","content":"Add a cache."}}\n{"type":"assistant","uuid":"m2","message":{"role":"assistant","content":[{"type":"text","text":"Adding it."}]}}\n')
+  writeFileSync(join(transcripts, 'whole', 'tool-results', 'out.txt'), 'x'.repeat(4096))
+  writeFileSync(join(transcripts, 'partial.jsonl'), '{"type":"user","uuid":"p1","message":{"role":"user","content":"Second session."}}\n')
+  writeFileSync(join(transcripts, 'unread.jsonl'), '{"type":"user","uuid":"u1","message":{"role":"user","content":"Third session."}}\n')
+  using archive = open(fixture)
+  archive.backfill(transcripts)
+  archive.index(false)
+  const { archiveId } = archive.status()
+  using raw = new Database(archiveFilename(data, archiveId))
+  raw.run("UPDATE preserved_files SET complete = 0 WHERE session_id = 'partial'")
+  raw.run("UPDATE indexed_files SET indexed_bytes = 0, lines = 0 WHERE session_id = 'unread'")
+  const captured = JSON.stringify({ source: 'capture', kind: 'tool.finished' })
+  raw.run("INSERT INTO observations (id, session_id, tool_use_id, request_hash, recorded_at, result) VALUES ('hook-1', 'hooks-only', 't1', 'h', 5, ?)", [captured])
+  raw.run("INSERT INTO observations (id, session_id, tool_use_id, request_hash, recorded_at, result) VALUES ('hook-2', 'whole', 't2', 'h', 6, ?)", [captured])
+  // A note the owner writes belongs to no host session, so it is never a session without a transcript.
+  raw.run("INSERT INTO observations (id, session_id, tool_use_id, request_hash, recorded_at, result) VALUES ('owner-1', 'local-owner', 't3', 'h', 7, '{}')")
+
+  const sessions = Object.fromEntries(archive.sessions().map(session => [session.session, session]))
+  expect(Object.keys(sessions).sort()).toEqual(['hooks-only', 'partial', 'unread', 'whole'])
+  expect(sessions.whole).toMatchObject({ state: 'complete', host: 'claude', files: 2, transcripts: 1, indexedLines: 2, events: 2, captured: 1 })
+  // The stored tool result is copied and never indexed, so it does not count against the transcript.
+  expect(sessions.whole?.indexedBytes).toBe(sessions.whole?.transcriptBytes)
+  expect(sessions.partial).toMatchObject({ state: 'copying', transcripts: 1 })
+  expect(sessions.unread).toMatchObject({ state: 'awaiting-index', indexedBytes: 0 })
+  expect(sessions['hooks-only']).toMatchObject({ state: 'no-transcript', host: null, files: 0, captured: 1, events: 0 })
+
+  const { coverage } = archive.reconciliation()
+  expect(coverage).toMatchObject({ sessions: 4, complete: 1, copying: 1, awaitingIndex: 1, withoutTranscript: 1 })
+  expect(coverage.incomplete.map(session => session.session).sort()).toEqual(['hooks-only', 'partial', 'unread'])
+
+  const listed = Bun.spawnSync(['bun', resolve('source/host.ts'), 'manage', 'sessions'], {
+    cwd: fixture, env: { ...process.env, HISTORIAN_DATA_DIRECTORY: data }, stdout: 'pipe', stderr: 'pipe',
+  })
+  expect(listed.exitCode).toBe(0)
+  expect(JSON.parse(listed.stdout.toString())).toHaveLength(4)
+})
+
+test('names other archives recorded for the same project path and reads history across them without changing them', () => {
+  note(fixture, 'Shared by both archives.')
+  note(fixture, 'Also shared.', 'tool-2')
+  const elsewhere = join(fixture, 'elsewhere')
+  mkdirSync(elsewhere)
+  note(elsewhere, 'Another project entirely.')
+  const own = resolveProject(fixture, data).archiveId
+  const unrelated = resolveProject(elsewhere, data).archiveId
+
+  // An older archive for the same path: it began as a copy, then recorded something the current one never received.
+  const older = 'a'.repeat(64)
+  mkdirSync(dirname(archiveFilename(data, older)), { recursive: true })
+  {
+    using source = new Database(archiveFilename(data, own))
+    source.run('VACUUM INTO ?', [archiveFilename(data, older)])
+    using copy = new Database(archiveFilename(data, older))
+    const shared = copy.query<{ result: string }, []>('SELECT result FROM observations LIMIT 1').get()!
+    copy.run("INSERT INTO observations (id, session_id, tool_use_id, request_hash, recorded_at, result, note) VALUES ('only-older', 'session-0', 'tool-0', 'h', 1, ?, 'Recorded before the archives split.')",
+      [JSON.stringify({ ...JSON.parse(shared.result), id: 'only-older', archiveId: older })])
+    // Tables a first-version archive never had.
+    copy.exec('DROP TABLE capture_losses; DROP TABLE preserved_files; DROP TABLE indexed_files; PRAGMA user_version = 1')
+  }
+  const broken = 'b'.repeat(64)
+  mkdirSync(dirname(archiveFilename(data, broken)), { recursive: true })
+  writeFileSync(archiveFilename(data, broken), 'not a database')
+
+  // An archive that recorded only a worktree this archive also recorded, and never the path it is opened from.
+  const worktree = join(fixture, 'linked-worktree')
+  const linked = 'c'.repeat(64)
+  mkdirSync(dirname(archiveFilename(data, linked)), { recursive: true })
+  {
+    using other = new Database(archiveFilename(data, linked))
+    other.exec('CREATE TABLE observations (id TEXT PRIMARY KEY, session_id TEXT, tool_use_id TEXT, request_hash TEXT, recorded_at INTEGER, result TEXT, note TEXT)')
+    other.run("INSERT INTO observations VALUES ('linked-1', 's', 't', 'h', 2, ?, 'Recorded from the worktree.')", [JSON.stringify({ projectRoot: worktree, worktreeRoot: worktree })])
+    using mine = new Database(archiveFilename(data, own))
+    mine.run("INSERT INTO observations (id, session_id, tool_use_id, request_hash, recorded_at, result) VALUES ('from-worktree', 'session-9', 'tool-9', 'h', 3, ?)",
+      [JSON.stringify({ ...JSON.parse(mine.query<{ result: string }, []>('SELECT result FROM observations LIMIT 1').get()!.result), id: 'from-worktree', worktreeRoot: worktree })])
+  }
+
+  using archive = open(fixture)
+  const { otherArchives } = archive.reconciliation()
+  expect(otherArchives).toEqual([
+    { archiveId: older, schema: 1, observations: 3, firstWrite: 1, lastWrite: expect.any(Number), missingHere: 1 },
+    { archiveId: broken, unreadable: true },
+    { archiveId: linked, schema: 0, observations: 1, firstWrite: 2, lastWrite: 2, missingHere: 1 },
+  ])
+  expect(otherArchives.map(other => other.archiveId)).not.toContain(unrelated)
+
+  const across = archive.historyAcross()
+  expect(across.archives.map(entry => entry.archiveId)).toEqual([own, older, broken, linked])
+  // The two shared records appear once, and the older archive's own record comes first.
+  expect(across.history.map(entry => [entry.archiveId, entry.note])).toEqual([
+    [older, 'Recorded before the archives split.'], [linked, 'Recorded from the worktree.'], [own, null],
+    [own, 'Shared by both archives.'], [own, 'Also shared.'],
+  ])
+  expect(archive.history()).toHaveLength(3)
+
+  const manage = (...args: string[]) => Bun.spawnSync(['bun', resolve('source/host.ts'), 'manage', ...args], {
+    cwd: fixture, env: { ...process.env, HISTORIAN_DATA_DIRECTORY: data }, stdout: 'pipe', stderr: 'pipe',
+  })
+  expect(JSON.parse(manage('status').stdout.toString()).otherArchives).toHaveLength(3)
+  expect(JSON.parse(manage('history', 'all').stdout.toString()).history).toHaveLength(5)
+  expect(JSON.parse(manage('history').stdout.toString())).toHaveLength(3)
+
+  // Reading left the older archive as its last writer left it.
+  using after = new Database(archiveFilename(data, older), { readonly: true })
+  expect(after.query<{ user_version: number }, []>('PRAGMA user_version').get()?.user_version).toBe(1)
+  expect(after.query<{ tables: number }, []>("SELECT count(*) AS tables FROM sqlite_master WHERE name IN ('capture_losses', 'preserved_files')").get()?.tables).toBe(0)
+})

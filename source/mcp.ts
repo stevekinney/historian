@@ -213,13 +213,13 @@ export async function serveHistorian(dataDirectory: string, profile: 'owner' | '
   }
   if (owner) {
     server.registerTool('get_status', {
-      description: 'Read archive capture, model allowances, and the latest captured sessions.',
+      description: 'Read archive capture, how completely each session is preserved and indexed, other archives recorded for this project path, and the latest captured sessions.',
       annotations: { readOnlyHint: true, openWorldHint: false },
     }, () => {
       try {
         const archive = openArchive(dataDirectory, getProject())
         try {
-          const status = { ...archive.status(), claudeCaptureProfile: process.env.HISTORIAN_CAPTURE_MODE ?? 'mod', captureSessions: archive.captureSessions() }
+          const status = { ...archive.status(), ...archive.reconciliation(), claudeCaptureProfile: process.env.HISTORIAN_CAPTURE_MODE ?? 'mod', captureSessions: archive.captureSessions() }
           return { content: [{ type: 'text', text: JSON.stringify(status) }], structuredContent: status }
         } finally {
           archive.close()
