@@ -14,7 +14,7 @@ import { capturedReceiptSchema, captureSettings, projectExcerpt, type CaptureSet
 import { archiveFilename, openArchiveDatabase, readCaptureSettings, writeCapture } from './archive-storage.ts'
 import { backfillSessions, initializePreservation, preservationStatus, purgePreservation } from './preserve.ts'
 import { coverageSummary, projectDirectories, relatedArchives, relatedRecords, sessionCoverage } from './coverage.ts'
-import { eventIndexStatus, getEvent, indexSessions, initializeEventIndex, searchEvents } from './event-index.ts'
+import { eventIndexStatus, getEvent, indexSessions, initializeEventIndex, resolveRepositories, searchEvents } from './event-index.ts'
 import { cleanReview, experimentHistoryInput, initializeProcessReviews, listProcessExperiments, processLedger, type ProcessAction, type ProcessReviewInput } from './process-review.ts'
 
 export const operation = z.enum(['record_note', 'save_image', 'search_history', 'get_history', 'generate_artifact', 'record_process_review', 'list_process_experiments', 'get_usage', 'search_events', 'get_event', 'record_decisions'])
@@ -117,7 +117,6 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
       if (!preview) throw new ArchiveError('historian_context_unavailable')
       const source = attribution.parse(JSON.parse(preview.context))
       const metadata = noteMetadata.parse(options.metadata ?? {})
-      if (metadata.evidenceIds) metadata.evidenceIds = database.transaction(() => metadata.evidenceIds?.map(citable))
       const { retryKey, ...details } = metadata
       const findRetry = database.query<{ request_hash: string; result: string }, [string, string]>(
         'SELECT keys.request_hash, observations.result FROM operation_receipts AS keys JOIN observations ON observations.id = keys.observation_id WHERE keys.operation = ? AND keys.retry_key = ?',
@@ -141,6 +140,9 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         if (previous) return receiptSchema.parse(JSON.parse(previous.result))
 
         if ((details.kind === 'correction') !== Boolean(details.amends)) throw new ArchiveError('historian_invalid_correction')
+        // A cited event gets its record here, inside the write, so a note that is refused leaves no record behind.
+        // The request hash above is of the IDs as submitted, which a retry repeats.
+        if (details.evidenceIds) details.evidenceIds = details.evidenceIds.map(citable)
         for (const id of [...details.evidenceIds ?? [], ...[details.amends, details.anchor].filter(id => id !== undefined)]) {
           assertRecord(database, id)
         }
@@ -258,6 +260,8 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         }
         database.run('DELETE FROM bindings WHERE token = ?', [token ?? ''])
       })
+      // A note may sit in a checkout no session ran in, so each one's repository is named before notes are narrowed by it.
+      if (selection.repository && recordKinds.some(kind => kind === selection.kind)) resolveRepositories(database)
       // Reading a long history takes time. A read transaction gives one consistent view without holding the write
       // lock, so sessions that are recording are never kept waiting by an export.
       const snapshot = database.transaction(() => {
@@ -266,9 +270,20 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         if (!kind) return artifactSnapshot(database, selection)
         // Notes people recorded are milestones too. They live beside the event index, so read every one in the range.
         const notes: RecordNote[] = []
+        // A note belongs to the repository and branch it was recorded in, so a selection by either narrows notes as it narrows events.
+        const recordedIn = database.query<{ worktree: string | null; branch: string | null; repository: string | null }, [string]>(`
+          SELECT json_extract(result, '$.worktreeRoot') AS worktree, json_extract(result, '$.branch') AS branch,
+            (SELECT repository FROM event_directories WHERE directory = json_extract(result, '$.worktreeRoot')) AS repository
+          FROM observations WHERE id = ?`)
+        const inPlace = (id: string) => {
+          if (!selection.repository && !selection.branch) return true
+          const place = recordedIn.get(id)
+          if (selection.branch && place?.branch !== selection.branch) return false
+          return !selection.repository || place?.repository === selection.repository || place?.worktree === selection.repository
+        }
         for (let offset: number | null = 0; offset !== null;) {
           const found = searchHistory(database, historyFilters.parse({ from: selection.from, to: selection.to, session: selection.session, limit: 100, offset }))
-          for (const match of found.matches) if (match.kind === 'note') notes.push({ id: match.id, at: match.recorded_at, session: match.session_id, text: match.excerpt })
+          for (const match of found.matches) if (match.kind === 'note' && inPlace(match.id)) notes.push({ id: match.id, at: match.recorded_at, session: match.session_id, text: match.excerpt })
           offset = found.nextOffset
         }
         return buildRecord(database, kind, selection, settings().excludedPaths, notes)
@@ -392,8 +407,11 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
     },
     /** Preserves the sessions in a host transcript folder the owner names. */
     backfill(directory: string | string[] | undefined, host: 'claude' | 'codex' = 'claude') {
-      const directories = [directory ?? []].flat()
-      if (!directories.length) throw new ArchiveError('historian_transcript_directory_required')
+      const named = [directory ?? []].flat()
+      if (!named.length) throw new ArchiveError('historian_transcript_directory_required')
+      // One of several folders may not exist yet, such as the folder Codex makes when it first archives a session.
+      const directories = named.filter(folder => existsSync(folder))
+      if (!directories.length) throw new ArchiveError('historian_transcript_directory_missing')
       const preserved = backfillSessions(database, dataDirectory, identity.archiveId, directories.map(folder => realpathSync(folder)), host, projectDirectories(database, identity))
       return { ...preserved, indexed: indexSessions(database, dataDirectory, identity.archiveId) }
     },

@@ -82,6 +82,8 @@ export function citeEvidence(database: Database, identity: ProjectIdentity, id: 
     windows.set(voice, (windows.get(voice) ?? new Set()).add(voice.text.slice(Math.max(0, at - 240), at + quote.length + 240)))
     spoken.set(quote, voice)
   }
+  // A cited excerpt is kept whole. It is what a session chose to quote, each quote is at most 2,048 characters with 240
+  // on either side, and cutting it to the capture excerpt limit could cut out a quote the citation is checked against.
   const records = new Map([...windows].map(([voice, parts]) => [voice, pin(voice, [...parts].join('\n…\n'))]))
   return {
     items: [...records.values()],
@@ -111,6 +113,11 @@ export function acceptDecisions(database: Database, identity: ProjectIdentity, i
   const known = new Set(database.query<{ claim: string }, []>(
     "SELECT claim.value AS claim FROM synthesis_result, json_each(result, '$.claims') AS claim").all()
     .map(row => same(z.object({ statement: z.string(), status: z.string(), evidence: z.array(z.object({ evidenceId: z.string() })) }).parse(JSON.parse(row.claim)))))
+  // A relationship that names a claim the submission never made is a mistake to correct, not one to drop quietly.
+  const submittedKeys = new Set(submitted.data.claims.map(claim => claim.key))
+  if (submitted.data.relationships.some(edge => !submittedKeys.has(edge.from) || !submittedKeys.has(edge.to))) {
+    throw new ArchiveError('historian_relationship_invalid')
+  }
   const claims = submitted.data.claims.filter(claim => !known.has(same(claim)))
   const keys = new Set(claims.map(claim => claim.key))
   const relationships = submitted.data.relationships.filter(edge => keys.has(edge.from) && keys.has(edge.to))

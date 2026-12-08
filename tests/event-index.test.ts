@@ -286,14 +286,32 @@ test('names the repository an event ran in, across linked worktrees, and remembe
     use('w2', 'toolu_linked', 'Bash', { command: 'ls' }, linked),
     use('w3', 'toolu_plain', 'Bash', { command: 'ls' }, plain),
     use('w4', 'toolu_gone', 'Bash', { command: 'ls' }, join(projectRoot, 'gone')),
+    use('w5', 'toolu_removed', 'Bash', { command: 'ls' }, join(repository, 'removed')),
+    use('w6', 'toolu_metadata', 'Bash', { command: 'ls' }, join(repository, '.git')),
   ]))
   const identity = resolveProject(projectRoot, data)
   using database = openArchiveDatabase(data, identity.archiveId)
   preserveSession(database, data, identity.archiveId, { sessionId, host: 'claude', transcriptPath })
   indexSessions(database, data, identity.archiveId)
   const where = () => Object.fromEntries(searchEvents(database, { kind: 'command' }).matches.map(match => [match.id.split(':').at(-1), match.repository]))
-  expect(where()).toEqual({ toolu_main: repository, toolu_linked: repository, toolu_plain: null, toolu_gone: null })
-  expect(searchEvents(database, { repository }).matches).toHaveLength(2)
+  expect(where()).toEqual({ toolu_main: repository, toolu_linked: repository, toolu_plain: null, toolu_gone: null, toolu_removed: repository, toolu_metadata: repository })
+  expect(searchEvents(database, { repository }).matches).toHaveLength(4)
+  // Each directory keeps the root of its own checkout, so a file in a linked worktree can be named from that root.
+  const roots = () => Object.fromEntries(database.query<{ directory: string; root: string | null }, []>('SELECT directory, root FROM event_directories').all().map(place => [place.directory, place.root]))
+  // A folder that is gone, or one inside the repository's own metadata, has a repository and no root of its own.
+  expect(roots()).toEqual({
+    [repository]: repository, [linked]: linked, [plain]: null, [join(projectRoot, 'gone')]: null,
+    [join(repository, 'removed')]: null, [join(repository, '.git')]: null,
+  })
+
+  // An index that recorded directories without their roots asks again, and keeps what it knew about each event.
+  database.exec('DROP TABLE event_directories; CREATE TABLE event_directories (directory TEXT PRIMARY KEY, repository TEXT)')
+  {
+    using reopened = openArchiveDatabase(data, identity.archiveId)
+    indexSessions(reopened, data, identity.archiveId)
+    expect(reopened.query<{ root: string }, [string]>('SELECT root FROM event_directories WHERE directory = ?').get(linked)?.root).toBe(linked)
+  }
+  expect(where()).toMatchObject({ toolu_linked: repository })
 
   git('worktree', 'remove', '--force', linked)
   indexSessions(database, data, identity.archiveId, { rebuild: true })
@@ -320,10 +338,12 @@ test('indexes a forked session\'s inherited history once, under the session it c
   }
   indexSessions(database, data, identity.archiveId)
   const events = readEvents(database)
-  expect(events.filter(event => event.session_id === sessionId)).toHaveLength(22)
+  // The fork received the result of a call its parent made, so the commit that result shows is the parent's too.
+  expect(events.filter(event => event.session_id === sessionId)).toHaveLength(23)
   expect(events.find(event => event.id === sessionId + ':toolu_unfinished')).toMatchObject({ outcome: 'success' })
-  expect(events.filter(event => event.session_id === fork).map(event => [event.kind, event.source_id, event.commit_id, event.parent_id]))
-    .toEqual([['commit', 'toolu_unfinished', 'abc1234', sessionId + ':toolu_unfinished'], ['command', 'toolu_fork', null, null]])
+  expect(events.filter(event => event.kind === 'commit' && event.source_id === 'toolu_unfinished').map(event => [event.session_id, event.commit_id, event.parent_id]))
+    .toEqual([[sessionId, 'abc1234', sessionId + ':toolu_unfinished']])
+  expect(events.filter(event => event.session_id === fork).map(event => [event.kind, event.source_id])).toEqual([['command', 'toolu_fork']])
   expect(events.filter(event => event.session_id === orphan).map(event => event.source_id)).toEqual(['toolu_lost_parent', 'toolu_orphan'])
   expect(new Set(events.map(event => event.source_id + event.kind)).size).toBe(events.length)
   expect(events.filter(event => event.outcome === 'pending').map(event => event.source_id)).toEqual(['toolu_lost_parent'])
@@ -352,4 +372,110 @@ test('drops an index built by an earlier layout and reads it again from the pres
   expect(readEvents(database)).toHaveLength(0)
   expect(indexSessions(database, data, identity.archiveId).events).toBe(21)
   expect(searchEvents(database, { query: 'booking tests' }).matches).toHaveLength(1)
+})
+
+test('applies a result to its call when the fork that received it is read before the parent', () => {
+  const { data, host, identity, request, transcriptPath } = fixture()
+  const fork = '00000000-0000-4000-8000-00000000f02c'
+  expect(fork < sessionId).toBe(true)
+  appendFileSync(transcriptPath, jsonl([use('p1', 'toolu_unfinished', 'Bash', { command: 'git commit -q -m "Late commit" && git log --oneline -1' })]))
+  const late = jsonl([{ ...result('f0', 'toolu_unfinished', { stdout: 'abc1234 Late commit', stderr: '', interrupted: false }), sessionId: fork }])
+  writeFileSync(join(host, fork + '.jsonl'), readFileSync(transcriptPath, 'utf8') + late)
+  using database = openArchiveDatabase(data, identity.archiveId)
+  for (const session of [fork, sessionId]) {
+    preserveSession(database, data, identity.archiveId, { ...request, sessionId: session, transcriptPath: join(host, session + '.jsonl') })
+  }
+  indexSessions(database, data, identity.archiveId)
+  const events = readEvents(database)
+  expect(events.find(event => event.id === sessionId + ':toolu_unfinished')).toMatchObject({ outcome: 'success' })
+  // The commit belongs to the session whose call made it, like the call's own event.
+  expect(events.filter(event => event.kind === 'commit' && event.source_id === 'toolu_unfinished').map(event => [event.commit_id, event.session_id, event.source_file])).toEqual([['abc1234', sessionId, 'transcript.jsonl']])
+  const first = readEvents(database)
+  indexSessions(database, data, identity.archiveId, { rebuild: true })
+  expect(readEvents(database)).toEqual(first)
+})
+
+test('a printed commit takes the directory its command ran in, and a shortened transcript is read again', () => {
+  const { data, identity, request, transcriptPath } = fixture()
+  using database = openArchiveDatabase(data, identity.archiveId)
+  preserveSession(database, data, identity.archiveId, request)
+  indexSessions(database, data, identity.archiveId)
+  expect(readEvents(database).find(event => event.kind === 'commit' && event.commit_id === '3c6c2a8')).toMatchObject({ directory: worktree })
+
+  // The host rewrites the session to a shorter file: what was indexed from the longer one no longer stands.
+  writeFileSync(transcriptPath, jsonl([user('n1', 'A session rewritten to one prompt.', { origin: { kind: 'human' } })]))
+  preserveSession(database, data, identity.archiveId, request)
+  indexSessions(database, data, identity.archiveId)
+  expect(readEvents(database).filter(event => event.source_file === 'transcript.jsonl').map(event => event.title)).toEqual(['A session rewritten to one prompt.'])
+})
+
+test('reads a Codex file from where it stopped, keeps same-moment messages apart, and skips history an agent inherited', () => {
+  const projectRoot = realpathSync(mkdtempSync(join(tmpdir(), 'historian-index-codex-')))
+  const data = join(projectRoot, 'archive')
+  const rollout = join(projectRoot, 'rollout.jsonl')
+  const child = join(projectRoot, 'rollout-child.jsonl')
+  const moment = stamp()
+  const message = (role: string, text_: string, extra: object = {}) => ({ timestamp: moment, type: 'response_item', payload: { type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text: text_ }] }, ...extra })
+  const call = (id: string, cmd: string) => [
+    { timestamp: stamp(), type: 'response_item', payload: { type: 'custom_tool_call', call_id: id, name: 'exec_command', input: JSON.stringify({ cmd }) } },
+    { timestamp: stamp(), type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: id, output: 'Exit code: 0\nOutput:\nok' } },
+  ]
+  writeFileSync(rollout, jsonl([
+    { timestamp: stamp(), type: 'session_meta', payload: { id: 'codex-session', cwd: '/work/first' } },
+    { timestamp: stamp(), type: 'turn_context', payload: { cwd: '/work/second' } },
+    // Two messages with no ID and no ordinal, written in the same millisecond.
+    message('user', 'First of two.'), message('assistant', 'Second of two.'), message('user', 'Third, on the fifth line.'),
+  ]))
+  // The parent's first three records are copied into the agent's file before its own work.
+  writeFileSync(child, jsonl([
+    { timestamp: stamp(), type: 'session_meta', payload: { id: 'codex-child', cwd: '/work/second', subagent_history_start_ordinal: 3 } },
+    message('user', 'Inherited from the parent.', { ordinal: 1 }), message('assistant', 'Also inherited.', { ordinal: 2 }),
+    message('user', 'The agent\'s own instruction.', { ordinal: 3 }),
+    // No ID and no ordinal, on the same line number as a message in the parent's file.
+    message('assistant', 'The agent\'s reply, on its fifth line.'),
+  ]))
+  const identity = resolveProject(projectRoot, data)
+  using database = openArchiveDatabase(data, identity.archiveId)
+  const session = { sessionId: 'codex:codex-session', host: 'codex' as const, transcriptPath: rollout, agentTranscriptPaths: [child] }
+  preserveSession(database, data, identity.archiveId, session)
+  indexSessions(database, data, identity.archiveId)
+  appendFileSync(rollout, jsonl(call('call_later', 'bun test')))
+  preserveSession(database, data, identity.archiveId, session)
+  expect(indexSessions(database, data, identity.archiveId)).toMatchObject({ files: 1, events: 1 })
+
+  const events = readEvents(database)
+  expect(events.filter(event => event.source_file === 'transcript.jsonl').map(event => [event.kind, event.title, event.directory])).toEqual([
+    ['prompt', 'First of two.', '/work/second'], ['reply', 'Second of two.', '/work/second'], ['prompt', 'Third, on the fifth line.', '/work/second'],
+    // A line read in a later run still runs in the directory an earlier line named.
+    ['command', 'bun test', '/work/second'],
+  ])
+  expect(events.filter(event => event.source_file !== 'transcript.jsonl').map(event => event.title)).toEqual(['The agent\'s own instruction.', 'The agent\'s reply, on its fifth line.'])
+  indexSessions(database, data, identity.archiveId, { rebuild: true })
+  expect(readEvents(database)).toEqual(events)
+})
+
+test('pages an event between characters, hides an excluded path in its metadata, and names every directory', () => {
+  const { data, identity, request, transcriptPath } = fixture()
+  const body = 'a'.repeat(255) + 'é' + 'b'.repeat(40) + '日本語'
+  const elsewhere = Array.from({ length: 450 }, (_, index) => use('d' + index, 'toolu_d' + index, 'Bash', { command: 'true' }, 'relative-' + index))
+  appendFileSync(transcriptPath, jsonl([user('wide', body, { origin: { kind: 'human' } }), use('c1', 'toolu_secret', 'Bash', { command: 'ls' }, '/work/confidential/app'), ...elsewhere]))
+  using database = openArchiveDatabase(data, identity.archiveId)
+  preserveSession(database, data, identity.archiveId, request)
+  indexSessions(database, data, identity.archiveId)
+
+  let read = ''
+  for (let offset: number | null = 0, rounds = 0; offset !== null && rounds < 20; rounds++) {
+    const page = getEvent(database, { id: sessionId + ':wide', offset, maximumBytes: 256 })
+    read += page?.body ?? ''
+    offset = page?.next ?? null
+  }
+  expect(read).toBe(body)
+
+  const hidden = searchEvents(database, { tool: 'Bash', directory: '/work/confidential/app' }, ['confidential'])
+  expect(hidden.matches.map(match => match.directory)).toEqual(['/work/[excluded path]/app'])
+  expect(getEvent(database, { id: sessionId + ':toolu_secret' }, ['confidential'])?.directory).toBe('/work/[excluded path]/app')
+
+  // More directories than one round resolves: none is left unread after a single run.
+  expect(database.query<{ unread: number }, []>(
+    'SELECT count(DISTINCT directory) AS unread FROM events WHERE directory IS NOT NULL AND directory NOT IN (SELECT directory FROM event_directories)').get()?.unread).toBe(0)
 })

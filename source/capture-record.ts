@@ -110,11 +110,14 @@ export const captureSettingsAction = z.discriminatedUnion('action', [
 
 export type CaptureSettingsAction = z.infer<typeof captureSettingsAction>
 
+/** Makes a path match as written. `RegExp.escape` is missing from the older Node releases the companion still runs on. */
+const escapePattern = (value: string) => value.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&')
+
 /** Redacts a whole text of any length, for a reader that pages through it. */
 export function projectRedaction(value: string, excludedPaths: readonly string[]) {
   if (excludedPaths.length) {
     const replacement = '[excluded path]'
-    const pattern = [replacement, ...excludedPaths].map(path => RegExp.escape(path)).join('|')
+    const pattern = [replacement, ...excludedPaths].map(path => escapePattern(path)).join('|')
     value = value.replace(new RegExp(pattern, 'g'), replacement)
   }
   return redact(value)
@@ -124,7 +127,7 @@ export function projectRedaction(value: string, excludedPaths: readonly string[]
 export function projectExcerpt(value: string, excludedPaths: readonly string[], limit?: number) {
   if (excludedPaths.length) {
     const replacement = '[excluded path]'
-    const pattern = [replacement, ...excludedPaths].map(path => RegExp.escape(path)).join('|')
+    const pattern = [replacement, ...excludedPaths].map(path => escapePattern(path)).join('|')
     value = value.replace(new RegExp(pattern, 'g'), replacement)
   }
   return excerpt(value, limit)

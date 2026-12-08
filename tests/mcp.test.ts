@@ -163,6 +163,18 @@ test('an open Claude MCP connection retains evidence and accepts Codex writes af
       })
       const next = receipt.parse(linked.structuredContent)
       expect(next.archiveId).toBe(first.archiveId)
+      // A Codex turn records decisions through the same turn binding, with no token in the arguments.
+      const decided = await codex.callTool({
+        name: 'record_decisions',
+        arguments: {
+          claims: [{ key: 'follow-up', topic: 'Setup', statement: 'A follow-up note was recorded after Git initialization.', status: 'adopted', attribution: 'unknown', confidence: 'explicit',
+            evidence: [{ evidenceId: next.id, quote: 'A follow-up after Git initialization.' }], rationale: null }],
+          relationships: [],
+        },
+        _meta: { callId: 'decide', 'x-codex-turn-metadata': { session_id: threadId, thread_id: threadId, turn_id: turnId } },
+      })
+      expect(decided.isError, JSON.stringify(decided.content)).toBeFalsy()
+      expect(decided.structuredContent).toMatchObject({ state: 'done', duplicates: 0 })
       expect(archive.history().map(({ receipt }) => receipt.id)).toEqual([opening.id, first.id, next.id])
       expect((await call('get_history', { id: next.id })).structuredContent)
         .toMatchObject({ evidence: [{ id: first.id, text: request.text }] })

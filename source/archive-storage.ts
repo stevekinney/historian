@@ -51,6 +51,10 @@ export class Database implements Disposable {
     Reflect.apply(statement.run, statement, parameters)
   }
 
+  get inTransaction() {
+    return this.connection instanceof DatabaseSync ? this.connection.isTransaction : this.connection.inTransaction
+  }
+
   transaction<Result>(execute: () => Result, mode: 'DEFERRED' | 'IMMEDIATE' = 'IMMEDIATE'): Result {
     this.exec('BEGIN ' + mode)
     try {
@@ -59,8 +63,7 @@ export class Database implements Disposable {
       return result
     } catch (error) {
       // Some SQLite failures automatically roll back the transaction.
-      const active = this.connection instanceof DatabaseSync ? this.connection.isTransaction : this.connection.inTransaction
-      if (active) this.exec('ROLLBACK')
+      if (this.inTransaction) this.exec('ROLLBACK')
       throw error
     }
   }

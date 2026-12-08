@@ -224,7 +224,10 @@ test('a Codex backfill keeps only this project\'s sessions, under the IDs the ho
     const archived = join(host, 'archived_sessions')
     mkdirSync(archived)
     writeFileSync(join(archived, 'rollout-2026-11-28T10-07-00-01a2-moved.jsonl'), meta('01a2-moved', projectRoot, spawnedBy('01a2-main')))
-    const stores = [join(host, 'sessions'), archived]
+    // A folder that does not exist yet is read as empty.
+    const stores = [join(host, 'sessions'), archived, join(host, 'not-made-yet')]
+    const expanded = () => readdirSync(tmpdir()).filter(name => name.startsWith('historian-backfill-'))
+    const before = expanded()
     const summary = archive.backfill(stores, 'codex')
     expect(summary).toMatchObject({ sessions: 3, files: 6, otherProjects: 2, unreadable: 1, paused: false })
     using database = openArchiveDatabase(data, identity.archiveId)
@@ -242,7 +245,8 @@ test('a Codex backfill keeps only this project\'s sessions, under the IDs the ho
     expect(preservedFile(database, data, identity.archiveId, 'codex:01a2-packed', 'transcript.jsonl')?.toString()).toBe(meta('01a2-packed', projectRoot))
     // A second run copies nothing, and leaves nothing expanded behind.
     expect(archive.backfill(stores, 'codex')).toMatchObject({ sessions: 3, bytes: 0 })
-    expect(readdirSync(tmpdir()).filter(name => name.startsWith('historian-backfill-'))).toEqual([])
+    expect(expanded()).toEqual(before)
+    expect(() => archive.backfill(join(host, 'not-made-yet'), 'codex')).toThrow('historian_transcript_directory_missing')
     // The session's hook captures and its backfilled transcript are one session.
     database.run("INSERT INTO observations (id, session_id, tool_use_id, request_hash, recorded_at, result) VALUES ('hook-1', 'codex:01a2-main', 't', 'h', 5, ?)", [JSON.stringify({ source: 'capture' })])
     expect(archive.sessions().map(session => [session.session, session.state, session.captured]).sort()).toEqual([
@@ -317,4 +321,114 @@ test('a Codex backfill follows the repository to its worktrees and subdirectorie
     else process.env.GIT_DIR = redirected
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('a purge that lands while a file is being stored leaves nothing behind, and a pause keeps what was acknowledged', () => {
+  const { data, transcriptPath, identity, request } = fixture()
+  using archive = opened(data, identity)
+  using database = openArchiveDatabase(data, identity.archiveId)
+  preserveSession(database, data, identity.archiveId, request)
+  const acknowledged = readFileSync(transcriptPath)
+  appendFileSync(transcriptPath, '{"type":"user","uuid":"while-paused"}\n')
+
+  // Paused between the copy and its row: the new bytes are dropped and the earlier ones still read back whole.
+  const paused = preserveSession(database, data, identity.archiveId, request, { beforeCommit: () => archive.setPaused(true) })
+  expect(paused).toMatchObject({ paused: true, complete: false })
+  expect(preservedFile(database, data, identity.archiveId, sessionId, 'transcript.jsonl')).toEqual(acknowledged)
+
+  archive.setPaused(false)
+  let purges = 0
+  const purged = preserveSession(database, data, identity.archiveId, request, {
+    beforeCommit: () => {
+      if (!purges++) archive.purge(identity.archiveId)
+    },
+  })
+  expect(purged).toMatchObject({ paused: true, files: 0 })
+  expect(database.query<{ rows: number }, []>('SELECT count(*) AS rows FROM preserved_files').get()?.rows).toBe(0)
+  const transcripts = join(data, 'projects', identity.archiveId, 'transcripts')
+  expect(existsSync(transcripts) ? sourceFiles(transcripts) : []).toEqual([])
+})
+
+test('an agent file a hook named once is finished by a later run that does not name it', () => {
+  const { data, host, transcriptPath, identity } = fixture()
+  const child = join(host, 'rollout-child.jsonl')
+  writeFileSync(child, '{"type":"session_meta","payload":{"id":"child"}}\n' + 'x'.repeat(4000) + '\n')
+  using database = openArchiveDatabase(data, identity.archiveId)
+  const session = { sessionId: 'codex:parent', host: 'codex' as const, transcriptPath }
+  // The budget runs out on the main file, before the agent's file is reached.
+  const first = preserveSession(database, data, identity.archiveId, { ...session, agentTranscriptPaths: [child] }, { budgetBytes: 1 })
+  expect(first.complete).toBe(false)
+  expect(preservedFile(database, data, identity.archiveId, 'codex:parent', 'agents/rollout-child.jsonl')).toBeNull()
+  // The parent's later hooks name only the main file.
+  expect(preserveSession(database, data, identity.archiveId, session).complete).toBe(true)
+  expect(preservedFile(database, data, identity.archiveId, 'codex:parent', 'agents/rollout-child.jsonl')).toEqual(readFileSync(child))
+})
+
+test('an agent file that is already gone does not stop the session\'s own transcript from being kept', () => {
+  const { data, host, transcriptPath, identity } = fixture()
+  using database = openArchiveDatabase(data, identity.archiveId)
+  const session = { sessionId: 'codex:parent', host: 'codex' as const, transcriptPath, agentTranscriptPaths: [join(host, 'rollout-moved.jsonl')] }
+  preserveSession(database, data, identity.archiveId, session)
+  expect(preservedFile(database, data, identity.archiveId, 'codex:parent', 'transcript.jsonl')).toEqual(readFileSync(transcriptPath))
+  // The file is copied if it appears later, because its path was recorded.
+  writeFileSync(join(host, 'rollout-moved.jsonl'), '{"type":"session_meta","payload":{"id":"moved"}}\n')
+  preserveSession(database, data, identity.archiveId, { ...session, agentTranscriptPaths: [] })
+  expect(preservedFile(database, data, identity.archiveId, 'codex:parent', 'agents/rollout-moved.jsonl')).toEqual(readFileSync(join(host, 'rollout-moved.jsonl')))
+})
+
+test('recopies a transcript whose opening changed, and a backfill catches a change no window covers', () => {
+  const { data, host, transcriptPath, identity, request } = fixture()
+  const line = (id: string, text: string) => JSON.stringify({ type: 'user', uuid: id, text }) + '\n'
+  const filler = Array.from({ length: 200 }, (_, index) => line('m' + index, 'x'.repeat(80))).join('')
+  writeFileSync(transcriptPath, line('first', 'the original opening') + filler)
+  using database = openArchiveDatabase(data, identity.archiveId)
+  preserveSession(database, data, identity.archiveId, request)
+
+  // The first message changes, the last 4096 bytes do not, and a line is appended.
+  writeFileSync(transcriptPath, line('first', 'a rewritten opening!') + filler + line('added', 'later'))
+  preserveSession(database, data, identity.archiveId, request)
+  expect(preservedFile(database, data, identity.archiveId, sessionId, 'transcript.jsonl')).toEqual(readFileSync(transcriptPath))
+
+  // A change in the middle of the file, with the opening and closing windows intact and the length the same.
+  const middle = readFileSync(transcriptPath).toString().replace('"m100"', '"M100"')
+  writeFileSync(transcriptPath, middle + line('more', 'after the change'))
+  backfillSessions(database, data, identity.archiveId, host)
+  expect(preservedFile(database, data, identity.archiveId, sessionId, 'transcript.jsonl')).toEqual(readFileSync(transcriptPath))
+})
+
+test('starts a copy again when the stored file is shorter than the ledger says', () => {
+  const { data, transcriptPath, identity, request } = fixture()
+  using database = openArchiveDatabase(data, identity.archiveId)
+  preserveSession(database, data, identity.archiveId, request)
+  const stored = join(data, 'projects', identity.archiveId, 'transcripts', sessionId, 'transcript.jsonl.gz')
+  writeFileSync(stored, readFileSync(stored).subarray(0, 5))
+  appendFileSync(transcriptPath, '{"type":"user","uuid":"m3"}\n')
+  preserveSession(database, data, identity.archiveId, request)
+  expect(preservedFile(database, data, identity.archiveId, sessionId, 'transcript.jsonl')).toEqual(readFileSync(transcriptPath))
+})
+
+test('a Codex backfill reads an agent\'s parent from either place Codex has written it', () => {
+  const { projectRoot, data, host, identity } = fixture()
+  const store = join(host, 'codex')
+  mkdirSync(store)
+  writeFileSync(join(store, 'rollout-2026-11-28T10-00-00-top.jsonl'), JSON.stringify({ type: 'session_meta', payload: { id: 'top', cwd: projectRoot } }) + '\n')
+  writeFileSync(join(store, 'rollout-2026-11-28T10-01-00-kid.jsonl'), JSON.stringify({ type: 'session_meta', payload: { id: 'kid', cwd: projectRoot, parent_thread_id: 'top' } }) + '\n')
+  using archive = opened(data, identity)
+  expect(archive.backfill(store, 'codex')).toMatchObject({ sessions: 1, files: 2 })
+  expect(archive.sessions().map(session => session.session)).toEqual(['codex:top'])
+})
+
+test('a Codex session with more agents than one request carries keeps every one', () => {
+  const { projectRoot, data, host, identity } = fixture()
+  const store = join(host, 'many')
+  mkdirSync(store)
+  const meta = (id: string, parent?: string) => JSON.stringify({ type: 'session_meta', payload: { id, cwd: projectRoot, ...(parent ? { parent_thread_id: parent } : {}) } }) + '\n'
+  writeFileSync(join(store, 'rollout-2026-11-28T10-00-00-lead.jsonl'), meta('lead'))
+  for (let index = 0; index < 300; index++) {
+    const id = 'agent-' + String(index).padStart(3, '0')
+    writeFileSync(join(store, 'rollout-2026-11-28T10-01-00-' + id + '.jsonl'), meta(id, 'lead'))
+  }
+  using archive = opened(data, identity)
+  expect(archive.backfill(store, 'codex')).toMatchObject({ sessions: 1, files: 301 })
+  expect(archive.sessions()).toMatchObject([{ session: 'codex:lead', state: 'complete', files: 301, transcripts: 301 }])
 })
