@@ -19,6 +19,25 @@ if (process.argv[2] === 'runtime') {
 } else if (process.argv[2] === 'capture') {
   const { runCapture } = await import('./capture-writer.ts')
   await runCapture(process.argv.slice(3))
+} else if (process.argv[2] === 'preserve') {
+  // The host supplies the transcript location. Report a code, never a path or content, on failure.
+  if (!captureEnabled('mod')) process.exit(0)
+  try {
+    const { preserveRequest, preserveSession } = await import('./preserve.ts')
+    const { openArchiveDatabase } = await import('./archive-storage.ts')
+    const input = preserveRequest.extend({
+      projectRoot: z.string().min(1).max(4096), catchUp: z.boolean().optional(),
+      budgetBytes: z.number().int().positive().optional(),
+    }).parse(await readEnvelope(65_536))
+    const identity = resolveProject(input.projectRoot, dataDirectory)
+    using database = openArchiveDatabase(dataDirectory, identity.archiveId)
+    console.log(JSON.stringify(preserveSession(database, dataDirectory, identity.archiveId, input, {
+      catchUp: input.catchUp, budgetBytes: input.budgetBytes,
+    })))
+  } catch {
+    console.error('historian_preserve_failed')
+    process.exitCode = 1
+  }
 } else if (process.argv[2] === 'bind') {
   if (!captureEnabled('mod')) process.exit(1)
   const context = bindingInput.parse(await readEnvelope(16_384))
@@ -81,8 +100,8 @@ if (process.argv[2] === 'runtime') {
     console.log(JSON.stringify(hookConfiguration(confirmation), null, 2))
     process.exit(0)
   }
-  if (command !== 'status' && command !== 'history' && command !== 'decisions' && command !== 'pause' && command !== 'resume' && command !== 'purge' && command !== 'configure' && command !== 'correct' && command !== 'authorize-synthesis') {
-    throw new Error('Expected hooks, status, history, decisions, pause, resume, configure <json>, correct <record-id>, authorize-synthesis <requests>, or purge <archive-id>')
+  if (command !== 'status' && command !== 'history' && command !== 'decisions' && command !== 'pause' && command !== 'resume' && command !== 'purge' && command !== 'configure' && command !== 'correct' && command !== 'authorize-synthesis' && command !== 'backfill') {
+    throw new Error('Expected hooks, status, history, decisions, pause, resume, configure <json>, correct <record-id>, authorize-synthesis <requests>, backfill <transcript-directory> [codex], or purge <archive-id>')
   }
   const archive = openArchive(dataDirectory, resolveProject(process.cwd(), dataDirectory))
   try {
@@ -90,7 +109,9 @@ if (process.argv[2] === 'runtime') {
     if (command === 'purge') archive.purge(confirmation)
     if (command === 'configure') archive.configure(JSON.parse(confirmation ?? '{}'))
     if (command === 'authorize-synthesis') archive.authorizeSynthesis(confirmDecimalRequests(confirmation))
-    if (command === 'correct') {
+    if (command === 'backfill') {
+      console.log(JSON.stringify(archive.backfill(confirmation, process.argv[5] === 'codex' ? 'codex' : 'claude'), null, 2))
+    } else if (command === 'correct') {
       const target = recordReference.safeParse(confirmation)
       const correction = z.object({ text: z.string().trim().min(1).max(2048), rationale: noteMetadata.shape.rationale, evidenceIds: noteMetadata.shape.evidenceIds })
       const entry = correction.safeParse(await readEnvelope(16_384).catch(() => undefined))
@@ -103,7 +124,7 @@ if (process.argv[2] === 'runtime') {
     archive.close()
   }
 } else {
-  throw new Error('Expected bind, capture, pane, serve, synthesize, or manage')
+  throw new Error('Expected bind, capture, pane, preserve, serve, synthesize, or manage')
 }
 
 function confirmDecimalRequests(value: string | undefined) {

@@ -1,6 +1,7 @@
 import type { Register } from 'claude-code'
 import { createSynthesisWorker } from './synthesis-worker'
 import { createCapture } from './capture'
+import { createPreservation } from './preservation'
 import { registerHistoryPane } from './history-pane'
 import { evidencePath, excerpt, isHistorianRequest, shellEvidence, shellEvidenceOutcome } from './capture-policy'
 
@@ -32,6 +33,7 @@ function loopKey(sessionId: string, agentId?: string) {
 export const register: Register = (on) => {
   const capture = createCapture()
   const synthesize = createSynthesisWorker()
+  const preserve = createPreservation()
   const activeTurns = new Map<string, ActiveTurn>()
   const pendingRequests = new Map<string, RecordingRequest>()
   const knownSessions = new Set<string>()
@@ -39,6 +41,8 @@ export const register: Register = (on) => {
   let occurrence = 0
   let synthesisTimer: { cancel(): void } | undefined
   let timer: { cancel(): void } | undefined
+  let preserveTimer: { cancel(): void } | undefined
+  let unpreserved = false
 
   registerHistoryPane(on)
 
@@ -62,10 +66,23 @@ export const register: Register = (on) => {
         },
       )
     })
+    preserveTimer ??= $.clock.every(60_000, () => {
+      if (!unpreserved) return
+      unpreserved = false
+      void preserve(
+      async () => ({ sessionId: await $.session.id(), projectRoot: await $.session.root(), transcriptPath: (await $.session.info()).transcriptPath }),
+      input => $.process.run([$.plugin.root + '/dist/historian', 'preserve'], { stdin: input, timeoutMs: 20_000 }), false, 268_435_456,
+    )
+    })
     if (origin) {
       knownSessions.add(origin.sessionId)
       capture.enqueue(origin, { kind: 'session.start', sourceId: activation, actor: 'host', outcome: 'startup' })
     }
+    // Earlier sessions that ended before their last bytes were stored catch up here.
+    void preserve(
+      async () => ({ sessionId: await $.session.id(), projectRoot: await $.session.root(), transcriptPath: (await $.session.info()).transcriptPath }),
+      input => $.process.run([$.plugin.root + '/dist/historian', 'preserve'], { stdin: input, timeoutMs: 20_000 }), true, 268_435_456,
+    )
     return next(event)
   })
 
@@ -119,6 +136,7 @@ export const register: Register = (on) => {
       const key = loopKey(origin.sessionId, event.agentId)
       const active = activeTurns.get(key)
       if (active?.id === event.turnId) activeTurns.delete(key)
+      unpreserved = true
       if (!active?.excluded && next.origin.plugin !== 'historian') {
         const usage = event.usage
         const model = usage && active?.id === event.turnId && active.input === usage.input_tokens &&
@@ -147,11 +165,17 @@ export const register: Register = (on) => {
     if (unload) {
       timer?.cancel()
       synthesisTimer?.cancel()
+      preserveTimer?.cancel()
     }
     // A single bounded write gives short-lived headless sessions a chance to
     // save their boundary and final evidence before the Mod is unloaded.
     await capture.finish(origin, { kind: 'session.end', sourceId: activation, actor: 'host', outcome: event.reason },
       input => $.process.run([$.plugin.root + '/dist/historian', 'capture'], { stdin: input, timeoutMs: 600 }), unload)
+    // Periodic calls keep this remainder small; anything it misses is stored when the next session starts.
+    await preserve(
+      async () => ({ sessionId: await $.session.id(), projectRoot: await $.session.root(), transcriptPath: (await $.session.info()).transcriptPath }),
+      input => $.process.run([$.plugin.root + '/dist/historian', 'preserve'], { stdin: input, timeoutMs: 1500 }), false, 33_554_432,
+    )
     return next(event)
   })
 

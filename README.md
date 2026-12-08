@@ -119,6 +119,18 @@ From the checkout or worktree, run `<path-to-historian-executable> manage status
 
 For Claude Code Mods, status also lists up to 30 recent losses with the session, event kind, source ID, and reason. Reasons cover rejected event data, unacknowledged writes, buffer overflow, and the final batch limit at shutdown. An unacknowledged batch gets one retry while the Mod is running. When space runs out, Historian keeps prompts, responses, and Git, build, and test evidence ahead of routine activity. Earlier archives recorded only a total. If the final write fails or the host exits before reporting a loss, that loss can still be missing from status.
 
+### Preserved transcripts
+
+Historian keeps a complete copy of each recorded session's host transcript under `transcripts/` in the project archive, including subagent transcripts, stored tool results, and workflow files. It stores new bytes when a session starts, about once a minute while turns complete, and when the session ends. A session that ends before its last bytes are stored catches up when the next session starts in that project. The Codex and classic Claude Code hooks preserve the file their hook input names. `manage status` reports the preserved sessions, files, and bytes, and how many files are still incomplete.
+
+To import sessions that ran before Historian was installed, name the host's transcript folder for the project. Add `codex` for a folder of Codex session files.
+
+```sh
+<path-to-historian-executable> manage backfill <transcript-directory>
+```
+
+The preserved copy is verbatim. See the [privacy notes](./PRIVACY.md) before backing up or sharing an archive directory. Pause stops preservation, and purge removes the preserved files.
+
 Open the Settings tab in `/historian:open` to pause or resume the archive, edit excluded paths, set the excerpt limit, or change the daily automatic synthesis allowance. Changes apply to Claude and Codex capture and to all linked worktrees using that archive. Read the same policy from either host with `manage status`.
 
 Use `manage configure '{"excerptBytes":1024,"excludedPaths":["private"],"automaticRequestsPerDay":0}'` to change the policy from the command line. Exclusions apply to recorded tool paths and literal path mentions in new excerpts. Set the excerpt limit to zero to capture metadata without automatic text excerpts. New archives start with automatic synthesis off. A positive daily allowance lets the Claude Code Mod send selected redacted evidence, including eligible queued evidence, to Claude. Existing archives keep their previous allowance. Use `manage decisions` to inspect accepted claims and their citations.

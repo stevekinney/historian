@@ -236,3 +236,35 @@ test('scheduled synthesis calls the model through the leased companion stages', 
   expect(actions).toEqual(['acquire', 'classify', 'finish'])
   expect(calls).toEqual(['classify', 'complete'])
 })
+
+test('asks the companion to preserve the transcript at start, after a turn, and at shutdown', async ($, on) => {
+  const project = '/actual-project'
+  const session = 'preserved-session'
+  const transcriptPath = '/host-store/preserved-session.jsonl'
+  const requests: { catchUp: boolean; transcriptPath: string; sessionId: string; projectRoot: string; host: string }[] = []
+  const clock = mock.clock(on)
+  on('session.id', () => ({ value: session }))
+  on('session.root', () => ({ value: project }))
+  on('session.info', () => ({ value: { transcriptPath } }))
+  on('session.start', () => ({ cwd: project }))
+  on('turn.start', (_api, event) => ({ turnId: event.turnId }))
+  on('turn.complete', (_api, event) => ({ text: event.answer }))
+  on('session.end', (_api, event) => ({ sessionId: event.sessionId }))
+  on('process.run', (_api, event) => {
+    if (event.argv.at(-1) === 'preserve') requests.push(JSON.parse(event.init?.stdin ?? '{}'))
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  await $.session.start({ cwd: project, surface: null, isInteractive: false })
+  await clock.advance(60_000)
+  expect(requests).toMatchObject([{ catchUp: true, transcriptPath, sessionId: session, projectRoot: project, host: 'claude' }])
+
+  // A quiet minute stores nothing; a completed turn makes the next minute's call.
+  await $.turn.start({ turnId: 'preserved-turn', text: 'Check storage.' })
+  await $.turn.complete({ turnId: 'preserved-turn', reason: 'answer', answer: 'SQLite works.', durationMs: 1, isAborted: false })
+  await clock.advance(60_000)
+  await clock.advance(60_000)
+  expect(requests.map(request => request.catchUp)).toEqual([true, false])
+
+  await $.session.end({ sessionId: session, reason: 'other', resume: { id: session } })
+  expect(requests.map(request => request.catchUp)).toEqual([true, false, false])
+})

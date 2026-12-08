@@ -1,0 +1,193 @@
+import { expect, test } from 'bun:test'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { openArchive } from '../source/archive'
+import { openArchiveDatabase } from '../source/archive-storage'
+import { resolveProject } from '../source/project-identity'
+import { backfillSessions, preserveSession, preservedFile, preservationStatus } from '../source/preserve'
+
+const sessionId = '0f6f3c1e-2b7a-4a55-9d0e-6f6f3c1e2b7a'
+
+/** Lays out a host session as Claude Code does: a main file beside a folder of the same name. */
+function fixture() {
+  const projectRoot = realpathSync(mkdtempSync(join(tmpdir(), 'historian-preserve-')))
+  const data = join(projectRoot, 'archive')
+  const host = join(projectRoot, 'host-store')
+  const folder = join(host, sessionId)
+  mkdirSync(join(folder, 'subagents'), { recursive: true })
+  mkdirSync(join(folder, 'tool-results'))
+  mkdirSync(join(folder, 'workflows', 'nested'), { recursive: true })
+  const transcriptPath = join(host, sessionId + '.jsonl')
+  writeFileSync(transcriptPath, '{"type":"user","uuid":"m1"}\n{"type":"assistant","uuid":"m2"}\n')
+  writeFileSync(join(folder, 'subagents', 'agent-a1.jsonl'), '{"type":"user","uuid":"a1"}\n')
+  writeFileSync(join(folder, 'subagents', 'agent-a2.jsonl'), '{"type":"user","uuid":"a2"}\n')
+  writeFileSync(join(folder, 'subagents', 'agent-a1.meta.json'), '{"agentType":"general-purpose"}')
+  writeFileSync(join(folder, 'tool-results', 'b0ek83h0y.txt'), 'API_KEY="fixture-secret-value"\n' + 'x'.repeat(70_000))
+  writeFileSync(join(folder, 'workflows', 'nested', 'run.json'), '{"steps":[]}')
+  const identity = resolveProject(projectRoot, data)
+  const request = { sessionId, host: 'claude' as const, transcriptPath }
+  return { projectRoot, data, host, folder, transcriptPath, identity, request }
+}
+
+function sourceFiles(root: string, prefix = ''): string[] {
+  return readdirSync(join(root, prefix), { withFileTypes: true }).flatMap(entry =>
+    entry.isDirectory() ? sourceFiles(root, join(prefix, entry.name)) : entry.isFile() ? [join(prefix, entry.name)] : [])
+}
+
+test('preserves every file of a session byte for byte and stores nothing new on a repeat', () => {
+  const { data, folder, transcriptPath, identity, request } = fixture()
+  using database = openArchiveDatabase(data, identity.archiveId)
+  const first = preserveSession(database, data, identity.archiveId, request)
+  expect(first).toMatchObject({ files: 6, complete: true })
+  expect(preservedFile(database, data, identity.archiveId, sessionId, 'transcript.jsonl')).toEqual(readFileSync(transcriptPath))
+  const relative = sourceFiles(folder)
+  expect(relative).toHaveLength(5)
+  for (const path of relative) {
+    expect(preservedFile(database, data, identity.archiveId, sessionId, path)).toEqual(readFileSync(join(folder, path)))
+  }
+  const stored = join(data, 'projects', identity.archiveId, 'transcripts')
+  expect(statSync(stored).mode & 0o077).toBe(0)
+  const second = preserveSession(database, data, identity.archiveId, request)
+  expect(second).toMatchObject({ files: 0, bytes: 0, complete: true })
+})
+
+test('appends only the new bytes of a growing transcript and recopies one that was rewritten', () => {
+  const { data, folder, transcriptPath, identity, request } = fixture()
+  using database = openArchiveDatabase(data, identity.archiveId)
+  preserveSession(database, data, identity.archiveId, request)
+  const addition = '{"type":"user","uuid":"m3"}\n'
+  appendFileSync(transcriptPath, addition)
+  const grown = preserveSession(database, data, identity.archiveId, request)
+  expect(grown).toMatchObject({ files: 1, bytes: Buffer.byteLength(addition), complete: true })
+  expect(preservedFile(database, data, identity.archiveId, sessionId, 'transcript.jsonl')).toEqual(readFileSync(transcriptPath))
+
+  // Same length or longer, but an earlier byte changed: the stored prefix no longer matches.
+  const subagent = join(folder, 'subagents', 'agent-a1.jsonl')
+  writeFileSync(subagent, '{"type":"user","uuid":"zz"}\n{"type":"user","uuid":"a3"}\n')
+  writeFileSync(join(folder, 'subagents', 'agent-a1.meta.json'), '{"agentType":"Explore"}')
+  const rewritten = preserveSession(database, data, identity.archiveId, request)
+  expect(rewritten.files).toBe(2)
+  expect(preservedFile(database, data, identity.archiveId, sessionId, 'subagents/agent-a1.jsonl')).toEqual(readFileSync(subagent))
+  expect(preservedFile(database, data, identity.archiveId, sessionId, 'subagents/agent-a1.meta.json')?.toString()).toBe('{"agentType":"Explore"}')
+})
+
+test('resumes within a byte budget and discards a partial write left by a killed process', () => {
+  const { data, transcriptPath, identity, request } = fixture()
+  using database = openArchiveDatabase(data, identity.archiveId)
+  const partial = preserveSession(database, data, identity.archiveId, request, { budgetBytes: 1 })
+  expect(partial.complete).toBe(false)
+  expect(partial.files).toBe(1)
+
+  // A process killed after appending but before recording leaves bytes the archive never acknowledged.
+  const stored = join(data, 'projects', identity.archiveId, 'transcripts', sessionId, 'transcript.jsonl.gz')
+  appendFileSync(stored, 'unacknowledged bytes')
+  appendFileSync(transcriptPath, '{"type":"user","uuid":"m3"}\n')
+  let rounds = 0
+  while (!preserveSession(database, data, identity.archiveId, request, { budgetBytes: 40_000 }).complete) {
+    if (++rounds > 20) throw new Error('Preservation did not converge')
+  }
+  expect(preservedFile(database, data, identity.archiveId, sessionId, 'transcript.jsonl')).toEqual(readFileSync(transcriptPath))
+  expect(preservationStatus(database)).toMatchObject({ sessions: 1, files: 6 })
+})
+
+test('catches up sessions it already knows and backfills the rest of a transcript folder', () => {
+  const { data, host, transcriptPath, identity, request } = fixture()
+  using database = openArchiveDatabase(data, identity.archiveId)
+  preserveSession(database, data, identity.archiveId, request)
+  appendFileSync(transcriptPath, '{"type":"user","uuid":"late"}\n')
+  const other = 'b2b2b2b2-0000-4000-8000-000000000002'
+  writeFileSync(join(host, other + '.jsonl'), '{"type":"user","uuid":"o1"}\n')
+  writeFileSync(join(host, 'notes.txt'), 'not a session')
+
+  // The next session's start names a different session; the earlier one still catches up.
+  const next = { sessionId: other, host: 'claude' as const, transcriptPath: join(host, other + '.jsonl') }
+  preserveSession(database, data, identity.archiveId, next, { catchUp: true })
+  expect(preservedFile(database, data, identity.archiveId, sessionId, 'transcript.jsonl')).toEqual(readFileSync(transcriptPath))
+
+  const third = 'c3c3c3c3-0000-4000-8000-000000000003'
+  writeFileSync(join(host, third + '.jsonl'), '{"type":"user","uuid":"t1"}\n')
+  const result = backfillSessions(database, data, identity.archiveId, host)
+  expect(result.sessions).toBe(3)
+  expect(preservedFile(database, data, identity.archiveId, third, 'transcript.jsonl')?.toString()).toContain('"t1"')
+  expect(preservationStatus(database).sessions).toBe(3)
+})
+
+test('refuses links, escaping paths and malformed sessions without copying anything outside the session', () => {
+  const { data, projectRoot, folder, identity, request } = fixture()
+  const outside = join(projectRoot, 'outside.txt')
+  writeFileSync(outside, 'outside the session')
+  symlinkSync(outside, join(folder, 'tool-results', 'linked.txt'))
+  symlinkSync(projectRoot, join(folder, 'workflows', 'loop'))
+  using database = openArchiveDatabase(data, identity.archiveId)
+  expect(preserveSession(database, data, identity.archiveId, request).files).toBe(6)
+  expect(preservedFile(database, data, identity.archiveId, sessionId, 'tool-results/linked.txt')).toBeNull()
+  expect(() => preservedFile(database, data, identity.archiveId, sessionId, '../../history.sqlite')).toThrow()
+  expect(() => preserveSession(database, data, identity.archiveId, { ...request, sessionId: '../escape' })).toThrow()
+  expect(() => preserveSession(database, data, identity.archiveId, { ...request, transcriptPath: 'relative.jsonl' })).toThrow()
+  const linked = join(projectRoot, 'linked-session.jsonl')
+  symlinkSync(outside, linked)
+  expect(preserveSession(database, data, identity.archiveId, { ...request, sessionId: 'linked-session', transcriptPath: linked }).files).toBe(0)
+})
+
+test('pause stops preservation and purge removes the preserved files', () => {
+  const { projectRoot, data, identity, request } = fixture()
+  const archive = openArchive(data, identity)
+  try {
+    archive.setPaused(true)
+    {
+      using database = openArchiveDatabase(data, identity.archiveId)
+      expect(preserveSession(database, data, identity.archiveId, request)).toMatchObject({ files: 0, paused: true })
+      expect(existsSync(join(data, 'projects', identity.archiveId, 'transcripts', sessionId))).toBe(false)
+    }
+    archive.setPaused(false)
+    {
+      using database = openArchiveDatabase(data, identity.archiveId)
+      expect(preserveSession(database, data, identity.archiveId, request).files).toBe(6)
+    }
+    expect(archive.status().preserved).toMatchObject({ sessions: 1, files: 6 })
+    archive.purge(identity.archiveId)
+    expect(existsSync(join(data, 'projects', identity.archiveId, 'transcripts'))).toBe(false)
+    expect(archive.status().preserved).toMatchObject({ sessions: 0, files: 0 })
+  } finally {
+    archive.close()
+  }
+  expect(projectRoot).toBeTruthy()
+})
+
+test('the preserve command reads a host envelope and reports what it stored', async () => {
+  const { projectRoot, data, transcriptPath } = fixture()
+  const child = Bun.spawn([process.execPath, resolve('source/host.ts'), 'preserve'], {
+    stdin: new Blob([JSON.stringify({ projectRoot, sessionId, host: 'claude', transcriptPath })]),
+    stdout: 'pipe', stderr: 'pipe', env: { ...process.env, HISTORIAN_DATA_DIRECTORY: data },
+  })
+  const output = await new Response(child.stdout).text()
+  expect(await child.exited).toBe(0)
+  expect(JSON.parse(output)).toMatchObject({ files: 6, complete: true })
+  // The local archive holds the original bytes; redaction applies only to what leaves it.
+  const identity = resolveProject(projectRoot, data)
+  using database = openArchiveDatabase(data, identity.archiveId)
+  expect(preservedFile(database, data, identity.archiveId, sessionId, 'tool-results/b0ek83h0y.txt')?.toString()).toContain('fixture-secret-value')
+})
+
+test('a standalone Codex hook preserves the session file and a child agent file it names', async () => {
+  const { projectRoot, data, host } = fixture()
+  const rollout = join(host, 'rollout-main.jsonl')
+  const child = join(host, 'rollout-child.jsonl')
+  writeFileSync(rollout, '{"type":"session_meta","payload":{"id":"codex-session"}}\n')
+  writeFileSync(child, '{"type":"session_meta","payload":{"id":"codex-child"}}\n')
+  async function hook(input: Record<string, unknown>) {
+    const process_ = Bun.spawn([process.execPath, resolve('source/host.ts'), 'capture', 'hook', 'codex'], {
+      stdin: new Blob([JSON.stringify({ cwd: projectRoot, session_id: 'codex-session', turn_id: 'turn-1', ...input })]),
+      stdout: 'pipe', stderr: 'pipe', env: { ...process.env, HISTORIAN_DATA_DIRECTORY: data, HISTORIAN_CAPTURE_MODE: 'mod' },
+    })
+    expect(await process_.exited).toBe(0)
+  }
+  await hook({ hook_event_name: 'Stop', transcript_path: rollout, last_assistant_message: 'Done.' })
+  // The child's stop names only its own file; the main file is the one already on record.
+  await hook({ hook_event_name: 'SubagentStop', agent_transcript_path: child, agent_id: 'codex-child' })
+  const identity = resolveProject(projectRoot, data)
+  using database = openArchiveDatabase(data, identity.archiveId)
+  expect(preservedFile(database, data, identity.archiveId, 'codex:codex-session', 'transcript.jsonl')).toEqual(readFileSync(rollout))
+  expect(preservedFile(database, data, identity.archiveId, 'codex:codex-session', 'agents/rollout-child.jsonl')).toEqual(readFileSync(child))
+})

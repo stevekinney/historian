@@ -11,6 +11,7 @@ import { ArchiveError, type ProjectIdentity } from './project-identity.ts'
 import { projectImage } from './project-image.ts'
 import { capturedReceiptSchema, captureSettings, projectExcerpt, type CaptureSettingsAction, type IncomingEvidence } from './capture-record.ts'
 import { archiveFilename, openArchiveDatabase, readCaptureSettings, writeCapture } from './archive-storage.ts'
+import { backfillSessions, initializePreservation, preservationStatus, purgePreservation } from './preserve.ts'
 import { cleanReview, experimentHistoryInput, initializeProcessReviews, listProcessExperiments, processLedger, type ProcessAction, type ProcessReviewInput } from './process-review.ts'
 
 export const operation = z.enum(['record_note', 'save_image', 'search_history', 'get_history', 'generate_artifact', 'record_process_review', 'list_process_experiments', 'get_usage'])
@@ -63,6 +64,7 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
   try {
     initializeSynthesis(database)
     initializeProcessReviews(database)
+    initializePreservation(database)
   } catch (error) {
     database.close()
     throw error
@@ -299,6 +301,7 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         ...identity,
         paused: Boolean(paused.get()?.paused),
         capture: settings(),
+        preserved: preservationStatus(database),
         synthesis: synthesisSummary(database, settings().automaticRequestsPerDay),
         ...database.query<{ lost: number; lastFailureAt: number | null }, []>(
           'SELECT lost, last_failure_at AS lastFailureAt FROM capture_health WHERE id = 1',
@@ -331,6 +334,11 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         }
       })
     },
+    /** Preserves the sessions in a host transcript folder the owner names. */
+    backfill(directory: string | undefined, host: 'claude' | 'codex' = 'claude') {
+      if (!directory) throw new ArchiveError('historian_transcript_directory_required')
+      return backfillSessions(database, dataDirectory, identity.archiveId, realpathSync(directory), host)
+    },
     purge(confirmation: string | undefined) {
       if (confirmation !== identity.archiveId) throw new ArchiveError('historian_purge_confirmation_required')
       database.transaction(() => {
@@ -343,6 +351,7 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         database.run('UPDATE capture_health SET lost = 0, last_failure_at = NULL WHERE id = 1')
         database.run('DELETE FROM capture_losses')
       })
+      purgePreservation(database, dataDirectory, identity.archiveId)
       database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
     },
   }
