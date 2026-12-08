@@ -111,7 +111,7 @@ test('a submission with one unsupported citation is rejected whole and leaves no
   const first = work.note(chosen)
   const events = work.session()
   const sound = work.claim('sqlite', 'The archive used SQLite.', events.reply, 'We chose SQLite')
-  const before = work.archive.status().observations
+  const before = work.archive.status().observations ?? 0
   for (const [input, reason] of [
     [{ claims: [sound, work.claim('invented', 'The archive used Redis.', first.id, 'We chose Redis')], relationships: [] }, 'historian_citation_invalid'],
     [{ claims: [sound, work.claim('misquoted', 'The archive used Redis.', events.prompt, 'We chose Redis')], relationships: [] }, 'historian_citation_invalid'],
@@ -302,4 +302,28 @@ test('a paused archive records no decision', () => {
     .toThrow('historian_archive_paused')
   work.archive.setPaused(false)
   expect(work.archive.decisions()).toEqual([])
+})
+
+test('a relationship naming a claim the submission never made is refused, and a refused note leaves no cited record', () => {
+  using work = fixture()
+  const first = work.note(chosen)
+  const events = work.session()
+  expect(() => work.archive.decide(work.bind('record_decisions'), {
+    claims: [work.claim('sqlite', 'The archive used SQLite.', first.id, 'We chose SQLite')],
+    relationships: [{ from: 'sqlite', to: 'sqlight', type: 'supersedes', evidence: [{ evidenceId: first.id, quote: 'We chose SQLite' }] }],
+  })).toThrow('historian_relationship_invalid')
+  expect(work.archive.decisions()).toEqual([])
+
+  // A correction that amends nothing is refused after its evidence is read. The event it cited gets no record.
+  const before = work.archive.status().observations ?? 0
+  expect(() => work.archive.record('record_note', work.bind('record_note'), 'A correction with nothing to correct.', {
+    metadata: { kind: 'correction', evidenceIds: [events.reply] },
+  })).toThrow('historian_invalid_correction')
+  expect(work.archive.status().observations).toBe(before)
+  // The same citation on a note that is accepted records the note and the event it cites.
+  const token = work.bind('record_note')
+  const accepted_ = work.archive.record('record_note', token, 'The reply settled it.', { metadata: { evidenceIds: [events.reply] } })
+  expect(work.archive.status().observations).toBe(before + 2)
+  expect(accepted_.noteMetadata?.evidenceIds).toHaveLength(1)
+  expect(accepted_.noteMetadata?.evidenceIds?.[0]).not.toBe(events.reply)
 })

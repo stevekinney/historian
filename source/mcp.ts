@@ -135,9 +135,13 @@ export async function serveHistorian(dataDirectory: string, profile: 'owner' | '
   server.registerTool('record_decisions', {
     description: 'Record the decisions and experiments you found in the project record, when the user asks for a retrospective or decision map. Each claim has key, topic, statement, status (proposed, tried, adopted, rejected, abandoned, revisited, outcome, uncertain), attribution (user, agent, model, tool, host, unknown), confidence (explicit, inferred), evidence and rationale (or null). Each citation has evidenceId, an event ID from search_events or a record ID from search_history, and quote, at least eight characters copied exactly from that event as get_event returned it. A relationship connects two claim keys with type supports, contradicts, supersedes, abandons or illustrates, and its own evidence. Quote from the title, body or output of the event. Words quoted from the answer to a question belong to the user, words from the output of a command belong to the tool, and the rest belong to the actor of the event. A claim already recorded with the same statement, status and sources is skipped and counted in duplicates, and a relationship that names a skipped claim is left out and counted in unlinked. An invalid citation rejects the whole call and records nothing. ' + decisionGuidance,
     annotations: writeAnnotations,
-    inputSchema: { ...decisionsInput.shape, historianBinding: binding },
-  }, ({ historianBinding, ...decisions }) => invoke('record_decisions', historianBinding,
-    (archive, token) => archive.decide(token, decisions)))
+    inputSchema: z.object({ ...decisionsInput.shape, ...writeBinding }),
+  }, (arguments_, extra) => {
+    // Codex binds a write through the turn its hook announced, carried in the call's metadata, as a note does.
+    const { historianBinding, ...decisions } = { historianBinding: undefined, ...arguments_ }
+    return invoke('record_decisions', typeof historianBinding === 'string' ? historianBinding : undefined,
+      (archive, token) => archive.decide(token, decisions), extra._meta)
+  })
   server.registerTool('record_note', {
     description: 'Record a short project history note and return its host attribution.',
     annotations: writeAnnotations,

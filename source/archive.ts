@@ -117,7 +117,6 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
       if (!preview) throw new ArchiveError('historian_context_unavailable')
       const source = attribution.parse(JSON.parse(preview.context))
       const metadata = noteMetadata.parse(options.metadata ?? {})
-      if (metadata.evidenceIds) metadata.evidenceIds = database.transaction(() => metadata.evidenceIds?.map(citable))
       const { retryKey, ...details } = metadata
       const findRetry = database.query<{ request_hash: string; result: string }, [string, string]>(
         'SELECT keys.request_hash, observations.result FROM operation_receipts AS keys JOIN observations ON observations.id = keys.observation_id WHERE keys.operation = ? AND keys.retry_key = ?',
@@ -141,6 +140,9 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
         if (previous) return receiptSchema.parse(JSON.parse(previous.result))
 
         if ((details.kind === 'correction') !== Boolean(details.amends)) throw new ArchiveError('historian_invalid_correction')
+        // A cited event gets its record here, inside the write, so a note that is refused leaves no record behind.
+        // The request hash above is of the IDs as submitted, which a retry repeats.
+        if (details.evidenceIds) details.evidenceIds = details.evidenceIds.map(citable)
         for (const id of [...details.evidenceIds ?? [], ...[details.amends, details.anchor].filter(id => id !== undefined)]) {
           assertRecord(database, id)
         }
