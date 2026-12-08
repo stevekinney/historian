@@ -25,6 +25,10 @@ const environment: Record<string, string | undefined> = {
   GIT_CONFIG_NOSYSTEM: '1',
   ENABLE_TOOL_SEARCH: 'false',
 }
+// A shell inside a Claude Code session marks every `claude` it starts as that session's child, and an interactive
+// child session writes no transcript file. The host sessions here stand for ones a person starts.
+delete environment.CLAUDE_CODE_CHILD_SESSION
+delete environment.CLAUDE_CODE_CHILD_NOTES_DIR
 const eventSchema = z.object({
   type: z.string(),
   subtype: z.string().optional(),
@@ -310,6 +314,8 @@ try {
   } finally {
     clearInterval(signalRequest)
   }
+  assert.equal([...new Bun.Glob(`projects/*/${switchSession}.jsonl`).scanSync({ cwd: configuration })].length > 0, true,
+    'The interactive session wrote no transcript file')
   const afterSwitch = readReceipts()
   const recorded = afterSwitch.filter(candidate => candidate.receipt.sessionId === switchSession)
   const requested = recorded.find(candidate => /interactive request fixture/.test(candidate.note ?? ''))
