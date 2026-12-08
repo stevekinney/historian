@@ -265,3 +265,56 @@ test('a Claude backfill joins a session the standalone hooks already recorded', 
     ['classic:' + sessionId, 'complete', 1], ['never-captured', 'complete', 0],
   ])
 })
+
+test('a Codex backfill follows the repository to its worktrees and subdirectories, and stops at another repository', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'historian-codex-git-')))
+  const git = (directory: string, ...args: string[]) => {
+    const result = Bun.spawnSync(['git', '-C', directory, '-c', 'user.name=Historian', '-c', 'user.email=historian@example.invalid', ...args], {
+      env: { ...process.env, GIT_CONFIG_COUNT: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }, stdout: 'pipe', stderr: 'pipe',
+    })
+    if (result.exitCode !== 0) throw new Error(result.stderr.toString())
+  }
+  const project = join(root, 'project')
+  const worktree = join(root, 'linked')
+  const nested = join(project, 'vendor', 'other')
+  const stranger = join(root, 'stranger')
+  for (const repository of [project, nested, stranger]) {
+    mkdirSync(repository, { recursive: true })
+    git(repository, 'init', '--initial-branch=trunk')
+    git(repository, 'commit', '--allow-empty', '-m', 'Fixture')
+  }
+  mkdirSync(join(project, 'packages', 'app'), { recursive: true })
+  git(project, 'worktree', 'add', worktree, '-b', 'side')
+  const store = join(root, 'sessions')
+  mkdirSync(store)
+  const session = (id: string, cwd: string, body = '') =>
+    writeFileSync(join(store, 'rollout-2026-11-28T10-00-00-' + id + (body ? '-copy' : '') + '.jsonl'), JSON.stringify({ type: 'session_meta', payload: { id, cwd } }) + '\n' + body)
+  session('at-root', project)
+  session('in-subdirectory', join(project, 'packages', 'app'))
+  session('in-worktree', worktree)
+  session('in-nested-repository', nested)
+  session('in-stranger', stranger)
+  // One session in two files: the longer file is the whole session.
+  session('at-root', project, '{"type":"event_msg","payload":{"type":"user_message","message":"The longer copy."}}\n')
+  const data = join(root, 'archive')
+  const redirected = process.env.GIT_DIR
+  // A Git variable in the environment must not point the check at another repository.
+  process.env.GIT_DIR = join(stranger, '.git')
+  try {
+    let identity
+    {
+      delete process.env.GIT_DIR
+      identity = resolveProject(project, data)
+      process.env.GIT_DIR = join(stranger, '.git')
+    }
+    using archive = opened(data, identity)
+    expect(archive.backfill(store, 'codex')).toMatchObject({ sessions: 3, otherProjects: 2, unreadable: 0 })
+    expect(archive.sessions().map(entry => entry.session).sort()).toEqual(['codex:at-root', 'codex:in-subdirectory', 'codex:in-worktree'])
+    using database = openArchiveDatabase(data, identity.archiveId)
+    expect(preservedFile(database, data, identity.archiveId, 'codex:at-root', 'transcript.jsonl')?.toString()).toContain('The longer copy.')
+  } finally {
+    if (redirected === undefined) delete process.env.GIT_DIR
+    else process.env.GIT_DIR = redirected
+    rmSync(root, { recursive: true, force: true })
+  }
+})

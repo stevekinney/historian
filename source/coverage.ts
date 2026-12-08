@@ -3,7 +3,7 @@ import { existsSync, readdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { archiveFilename, Database } from './archive-storage.ts'
 import { initializeEventIndex } from './event-index.ts'
-import type { ProjectIdentity } from './project-identity.ts'
+import { gitEnvironment, type ProjectIdentity } from './project-identity.ts'
 
 /**
  * Where one session's record stands:
@@ -179,8 +179,9 @@ export function relatedRecords(database: Database, dataDirectory: string, identi
  * A directory that no longer exists and was never recorded is not claimed.
  */
 export function projectDirectories(database: Database, identity: ProjectIdentity) {
+  const env = gitEnvironment()
   const git = (directory: string, ...args: string[]) => {
-    const result = spawnSync('git', ['--no-optional-locks', '-C', directory, ...args], { encoding: 'utf8', timeout: 2000 })
+    const result = spawnSync('git', ['--no-optional-locks', '-C', directory, ...args], { env, encoding: 'utf8', timeout: 2000 })
     return result.status === 0 ? result.stdout : ''
   }
   const real = (path: string) => {

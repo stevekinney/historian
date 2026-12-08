@@ -135,12 +135,18 @@ function beganWithGitInit(commonDirectory: string, isUnborn: boolean, hasRemote:
   return isUnborn && !hasRemote()
 }
 
+/** The environment for asking Git about a directory, without the variables that would point it at another repository. */
+export function gitEnvironment() {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !gitVariables.test(key)))
+  env.LC_ALL = 'C'
+  return env
+}
+
 /** Resolves the clone's archive ID and the originating worktree and revision. */
 export function resolveProject(directory: string, dataDirectory?: string): ProjectIdentity {
   if (!isAbsolute(directory)) throw new ArchiveError('historian_invalid_project_directory')
   const projectRoot = realpathSync(directory)
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !gitVariables.test(key)))
-  env.LC_ALL = 'C'
+  const env = gitEnvironment()
   function git(...args: string[]) {
     return spawnSync('git', ['--no-optional-locks', '-C', projectRoot, ...args], {
       env, encoding: 'utf8', timeout: 2000,

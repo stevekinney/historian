@@ -256,16 +256,21 @@ export type BackfillSummary = {
   unreadable: number
 }
 
-type CodexFile = { path: string; id: string; directory: string | null; parent: string | null }
+type CodexFile = { path: string; id: string; directory: string | null; parent: string | null; bytes: number }
 
 /** Reads who a Codex session file belongs to from its first line. A compressed file is read whole. */
 function codexFile(path: string): CodexFile | undefined {
   try {
     let line: Buffer
+    let bytes: number
     if (path.endsWith('.zst')) {
       if (typeof zlib.zstdDecompressSync !== 'function') return undefined
       line = zlib.zstdDecompressSync(readFileSync(path))
-    } else line = readRange(path, 0, Math.min(statSync(path).size, chunkBytes))
+      bytes = line.length
+    } else {
+      bytes = statSync(path).size
+      line = readRange(path, 0, Math.min(bytes, chunkBytes))
+    }
     const end = line.indexOf(0x0a)
     const meta = z.object({
       type: z.literal('session_meta'),
@@ -274,7 +279,7 @@ function codexFile(path: string): CodexFile | undefined {
     const spawned = z.object({ subagent: z.object({ thread_spawn: z.object({ parent_thread_id: z.string().min(1) }) }) })
       .safeParse(meta.payload.source)
     return {
-      path, id: meta.payload.id, directory: meta.payload.cwd ?? null,
+      path, bytes, id: meta.payload.id, directory: meta.payload.cwd ?? null,
       parent: spawned.success ? spawned.data.subagent.thread_spawn.parent_thread_id : null,
     }
   } catch {
@@ -335,8 +340,14 @@ export function backfillSessions(
         }
       }
     } else {
-      const files = directories.flatMap(codexFiles).map(path => codexFile(path) ?? (summary.unreadable++, undefined)).filter(file => file !== undefined)
-      const byId = new Map(files.map(file => [file.id, file]))
+      const byId = new Map<string, CodexFile>()
+      for (const path of directories.flatMap(codexFiles)) {
+        const file = codexFile(path)
+        if (!file) summary.unreadable++
+        // Codex can hold one session in two files, such as a copy left behind when it compressed the other. The longer one is the whole session.
+        else if (file.bytes >= (byId.get(file.id)?.bytes ?? 0)) byId.set(file.id, file)
+      }
+      const files = [...byId.values()]
       /**
        * The session an agent's file is kept with: the one at the top of its chain of spawns. An agent whose
        * spawning session is in none of the folders stands as a session of its own, so its work is still kept.
