@@ -365,28 +365,43 @@ test('names other archives recorded for the same project path and reads history 
   mkdirSync(dirname(archiveFilename(data, broken)), { recursive: true })
   writeFileSync(archiveFilename(data, broken), 'not a database')
 
+  // An archive that recorded only a worktree this archive also recorded, and never the path it is opened from.
+  const worktree = join(fixture, 'linked-worktree')
+  const linked = 'c'.repeat(64)
+  mkdirSync(dirname(archiveFilename(data, linked)), { recursive: true })
+  {
+    using other = new Database(archiveFilename(data, linked))
+    other.exec('CREATE TABLE observations (id TEXT PRIMARY KEY, session_id TEXT, tool_use_id TEXT, request_hash TEXT, recorded_at INTEGER, result TEXT, note TEXT)')
+    other.run("INSERT INTO observations VALUES ('linked-1', 's', 't', 'h', 2, ?, 'Recorded from the worktree.')", [JSON.stringify({ projectRoot: worktree, worktreeRoot: worktree })])
+    using mine = new Database(archiveFilename(data, own))
+    mine.run("INSERT INTO observations (id, session_id, tool_use_id, request_hash, recorded_at, result) VALUES ('from-worktree', 'session-9', 'tool-9', 'h', 3, ?)",
+      [JSON.stringify({ ...JSON.parse(mine.query<{ result: string }, []>('SELECT result FROM observations LIMIT 1').get()!.result), id: 'from-worktree', worktreeRoot: worktree })])
+  }
+
   using archive = open(fixture)
   const { otherArchives } = archive.reconciliation()
   expect(otherArchives).toEqual([
     { archiveId: older, schema: 1, observations: 3, firstWrite: 1, lastWrite: expect.any(Number), missingHere: 1 },
     { archiveId: broken, unreadable: true },
+    { archiveId: linked, schema: 0, observations: 1, firstWrite: 2, lastWrite: 2, missingHere: 1 },
   ])
   expect(otherArchives.map(other => other.archiveId)).not.toContain(unrelated)
 
   const across = archive.historyAcross()
-  expect(across.archives.map(entry => entry.archiveId)).toEqual([own, older, broken])
+  expect(across.archives.map(entry => entry.archiveId)).toEqual([own, older, broken, linked])
   // The two shared records appear once, and the older archive's own record comes first.
   expect(across.history.map(entry => [entry.archiveId, entry.note])).toEqual([
-    [older, 'Recorded before the archives split.'], [own, 'Shared by both archives.'], [own, 'Also shared.'],
+    [older, 'Recorded before the archives split.'], [linked, 'Recorded from the worktree.'], [own, null],
+    [own, 'Shared by both archives.'], [own, 'Also shared.'],
   ])
-  expect(archive.history()).toHaveLength(2)
+  expect(archive.history()).toHaveLength(3)
 
   const manage = (...args: string[]) => Bun.spawnSync(['bun', resolve('source/host.ts'), 'manage', ...args], {
     cwd: fixture, env: { ...process.env, HISTORIAN_DATA_DIRECTORY: data }, stdout: 'pipe', stderr: 'pipe',
   })
-  expect(JSON.parse(manage('status').stdout.toString()).otherArchives).toHaveLength(2)
-  expect(JSON.parse(manage('history', 'all').stdout.toString()).history).toHaveLength(3)
-  expect(JSON.parse(manage('history').stdout.toString())).toHaveLength(2)
+  expect(JSON.parse(manage('status').stdout.toString()).otherArchives).toHaveLength(3)
+  expect(JSON.parse(manage('history', 'all').stdout.toString()).history).toHaveLength(5)
+  expect(JSON.parse(manage('history').stdout.toString())).toHaveLength(3)
 
   // Reading left the older archive as its last writer left it.
   using after = new Database(archiveFilename(data, older), { readonly: true })
