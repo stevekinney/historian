@@ -1,13 +1,13 @@
 import { expect, test } from 'bun:test'
-import { prepareSynthesisEvidence, validateExtractedHistory, type ExtractedHistory } from '../source/decision-evidence'
+import { validateExtractedHistory, type ExtractedHistory } from '../source/decision-evidence'
 import { evaluateCase, historyCorpus } from './history-corpus'
 
 for (const scenario of historyCorpus) {
   test('corpus: ' + scenario.name, () => {
     const ids = new Map(scenario.sources.map(item => [item.key, 'fixture-' + item.key]))
-    const context = prepareSynthesisEvidence(scenario.sources.map((item, index) => ({
-      id: ids.get(item.key) ?? '', text: item.text, actor: item.actor ?? 'user', source: 'capture', observedAt: index,
-    })), 'haiku').evidence
+    const context = scenario.sources.map((item, index) => ({
+      id: ids.get(item.key) ?? '', text: item.text, actor: item.actor ?? 'user', source: 'capture' as const, observedAt: index,
+    }))
     function citation(key: string) {
       const id = ids.get(key) ?? ''
       return { evidenceId: id, quote: context.find(item => item.id === id)?.text ?? '' }

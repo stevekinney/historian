@@ -40,14 +40,14 @@ test('pane settings govern Claude Mod and Codex capture in the same archive', ()
   try {
     const request = { projectRoot, decisionsOnly: false, filters: { offset: 0, limit: 5 } }
     const initial = read(['pane'], { ...request, settings: { action: 'read' } })
-    expect(initial.policy).toMatchObject({ automaticRequestsPerDay: 0, excludedPaths: [] })
-    expect(read(['synthesize'], { projectRoot, command: { action: 'acquire' } })).toEqual({ state: 'budget' })
+    expect(initial.policy).toMatchObject({ excerptBytes: 2048, excludedPaths: [] })
+    expect(run(['synthesize'], { projectRoot, command: { action: 'acquire' } }).exitCode).toBe(1)
     const policy = { excerptBytes: 5, excludedPaths: ['private'] }
     const configure = { ...request, settings: { action: 'configure', policy } }
     expect(run(['pane'], configure).exitCode).toBe(1)
     expect(run(['pane'], { ...configure, archiveId: 'wrong-archive' }).exitCode).toBe(1)
     const pane = (settings: object) => read(['pane'], { ...request, archiveId: initial.archiveId, settings })
-    expect(pane(configure.settings).policy).toMatchObject({ ...policy, automaticRequestsPerDay: 0 })
+    expect(pane(configure.settings).policy).toMatchObject(policy)
     expect(pane({ action: 'pause', paused: true }).coverage.paused).toBe(true)
     capture('paused-turn')
     expect(read(['manage', 'status'])).toMatchObject({ archiveId: initial.archiveId, paused: true, observations: 0 })
@@ -56,11 +56,9 @@ test('pane settings govern Claude Mod and Codex capture in the same archive', ()
     expect(read(['manage', 'history']).map((row: { receipt: object }) => row.receipt)).toMatchObject([
       { sessionId: 'claude', text: 'Claud' }, { sessionId: 'codex:codex-host', text: 'Codex' },
     ])
-    expect(read(['synthesize'], { projectRoot, command: { action: 'acquire' } })).toEqual({ state: 'budget' })
-    expect(pane({ action: 'configure', policy: { automaticRequestsPerDay: 2 } }).policy)
-      .toMatchObject({ ...policy, automaticRequestsPerDay: 2 })
-    expect(read(['manage', 'status'])).toMatchObject({ archiveId: initial.archiveId, capture: { ...policy, automaticRequestsPerDay: 2 } })
-    expect(read(['synthesize'], { projectRoot, command: { action: 'acquire' } })).toMatchObject({ state: 'classify' })
+    // The retired request allowance is no longer a setting.
+    expect(run(['pane'], { ...request, archiveId: initial.archiveId, settings: { action: 'configure', policy: { automaticRequestsPerDay: 2 } } }).exitCode).toBe(1)
+    expect(read(['manage', 'status'])).toMatchObject({ archiveId: initial.archiveId, capture: policy, decisions: 0 })
   } finally {
     rmSync(projectRoot, { recursive: true, force: true })
   }
@@ -234,14 +232,14 @@ test('fallback and Mod capture share a clone archive and respect the selected Cl
     })!])).toBe(2)
     expect(isolated.capture([fallbackEvidence('codex', { ...common, cwd: clone, ...prompt })!])).toBe(1)
     const status = archive.status()
-    expect(status).toMatchObject({ observations: 5, pending: 1 })
+    expect(status).toMatchObject({ observations: 5 })
     expect(archive.captureSessions()).toEqual(expect.arrayContaining([
       { mode: 'mod', session: 'same-native-id', kinds: ['turn.complete'] },
       { mode: 'classic', session: 'classic:same-native-id', kinds: ['tool.call', 'turn.start'] },
       { mode: 'codex', session: 'codex:same-native-id', kinds: ['tool.call', 'turn.start'] },
     ]))
     expect(resolveProject(checkout).archiveId).toBe(status.archiveId)
-    expect(isolated.status()).toMatchObject({ observations: 1, pending: 0 })
+    expect(isolated.status()).toMatchObject({ observations: 1 })
     expect(isolated.status().archiveId).not.toBe(status.archiveId)
     const rows = archive.history()
     const history = JSON.stringify(rows)
@@ -287,7 +285,7 @@ test('owner-only commands record a note and screenshot and publish an offline hi
     expect(existsSync(join(directory, 'historian-exports'))).toBe(false)
     expect(html).toContain('Keep the index local.')
     expect(html).toContain('<dt>Recorder</dt><dd>manual</dd>')
-    expect(archive.status().pending).toBe(0)
+    expect(archive.status().decisions).toBe(0)
   } finally {
     close()
   }

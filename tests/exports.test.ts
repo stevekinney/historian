@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { openArchive } from '../source/archive'
 import type { IncomingEvidence } from '../source/capture-record'
+import { captureBatch } from '../source/capture-record'
 import { resolveProject } from '../source/project-identity'
 import { exportFixture } from './export-fixture'
 import type { ArtifactData } from '../source/artifact-snapshot'
@@ -25,12 +26,12 @@ test('the pane companion reads scoped pages and cited evidence without publishin
     expect(first.exitCode, first.stderr.toString()).toBe(0)
     const page = JSON.parse(first.stdout.toString())
     expect(page).toMatchObject({ nextOffset: 1, coverage: { lost: 1 }, entries: [
-      { id: fixture.current + ':postgres', revised: true },
+      { id: fixture.postgresClaim, revised: true },
     ] })
     const second = read({ filters: { ...filters, offset: 1 } })
     expect(second.exitCode, second.stderr.toString()).toBe(0)
-    expect(JSON.parse(second.stdout.toString())).toMatchObject({ nextOffset: null, entries: [{ id: fixture.current + ':sqlite' }] })
-    const evidence = read({ filters, archiveId: page.archiveId, recordId: fixture.current + ':postgres' })
+    expect(JSON.parse(second.stdout.toString())).toMatchObject({ nextOffset: null, entries: [{ id: fixture.sqliteClaim }] })
+    const evidence = read({ filters, archiveId: page.archiveId, recordId: fixture.postgresClaim })
     expect(evidence.exitCode, evidence.stderr.toString()).toBe(0)
     expect(JSON.parse(evidence.stdout.toString())).toMatchObject({ record: {
       text: 'Adopted PostgreSQL.', effectiveText: 'Clarification. PostgreSQL is for shared hosting only.',
@@ -47,20 +48,21 @@ test('the pane companion reads scoped pages and cited evidence without publishin
 test('episode lookup and exports join cross-session decisions only through included supporting evidence', () => {
   const projectRoot = realpathSync(mkdtempSync(join(tmpdir(), 'historian-episode-')))
   const archive = openArchive(join(projectRoot, 'archive'), resolveProject(projectRoot))
-  const token = z.object({ token: z.uuid() })
+  const accepted = z.object({ state: z.literal('done'), claims: z.tuple([z.string()]) })
   try {
-    archive.configure({ automaticRequestsPerDay: 20 })
+    // Each decision gets its own moment: two recorded in one millisecond are ordered by their random IDs.
+    let moment = Date.now()
     function decide(sessionId: string, text: string, key: string, shared?: { evidenceId: string; quote: string }) {
+      const now = moment += 10
       const binding = archive.bind({ projectRoot, sessionId, toolUseId: key, operation: 'record_note' })
-      const record = archive.record('record_note', binding, text, { metadata: { evidenceIds: shared ? [shared.evidenceId] : [] } })
-      const selected = token.parse(archive.synthesize({ action: 'acquire' }))
-      const completion = token.parse(archive.synthesize({ action: 'classify', token: selected.token, label: 'decision activity' }))
+      const record = archive.record('record_note', binding, text, { now, metadata: { evidenceIds: shared ? [shared.evidenceId] : [] } })
       const citation = { evidenceId: record.id, quote: text }
-      expect(archive.synthesize({ action: 'finish', token: completion.token, text: JSON.stringify({
-        claims: [{ key, topic: 'Storage', statement: text, status: 'adopted', attribution: 'model', confidence: 'explicit', evidence: shared ? [citation, shared] : [citation], rationale: null }],
-        relationships: [],
-      }) })).toEqual({ state: 'done', claims: 1 })
-      return { citation, claimId: record.id + ':' + key }
+      const decided = accepted.parse(archive.decide(
+        archive.bind({ projectRoot, sessionId, toolUseId: key + ':decide', operation: 'record_decisions' }),
+        { claims: [{ key, topic: 'Storage', statement: text, status: 'adopted', attribution: 'model', confidence: 'explicit', evidence: shared ? [citation, shared] : [citation], rationale: null }], relationships: [] },
+        now + 1,
+      ))
+      return { citation, claimId: decided.claims[0] }
     }
     const first = decide('offline', 'Use SQLite for offline storage.', 'offline')
     const followup = decide('followup', 'Use the existing SQLite decision for imports.', 'followup', first.citation)
@@ -116,7 +118,10 @@ test('portable reports cite the snapshot, apply revisions, include opted-in medi
   const fixture = exportFixture()
   try {
     const preview = fixture.export({ preview: true, includeImages: true })
-    expect(preview).toMatchObject({ count: 7, images: 1 })
+    // Two decisions, a correction and an image are listed. The activity they cite comes along as evidence.
+    expect(preview).toMatchObject({ count: 4, images: 1, omissions: [expect.stringMatching(/^Captured activity not listed: 1 records/)] })
+    // A limit asks for the latest records of every kind instead.
+    expect(fixture.export({ preview: true, includeImages: true, limit: 100 })).toMatchObject({ count: 7, images: 1, omissions: [] })
     expect(existsSync(join(fixture.projectRoot, 'historian-exports'))).toBe(false)
     const output = publication.parse(fixture.export({ kind: 'decision-map', includeImages: true }))
     const markdown = readFileSync(join(output.path, 'history.md'), 'utf8')
@@ -128,14 +133,14 @@ test('portable reports cite the snapshot, apply revisions, include opted-in medi
     expect(html).toContain('Adopted PostgreSQL')
     expect(html).toContain('&lt;script&gt;fixture()&lt;/script&gt;')
     expect(html).toContain('Directed relationships and supporting evidence')
-    expect(data.edges).toEqual([{ from: fixture.current + ':postgres', to: fixture.current + ':sqlite', type: 'supersedes', evidence: [fixture.current] }])
+    expect(data.edges).toEqual([{ from: fixture.postgresClaim, to: fixture.sqliteClaim, type: 'supersedes', evidence: [fixture.current] }])
     expect(data.episodes).toEqual([expect.objectContaining({
-      members: expect.arrayContaining([fixture.current + ':sqlite', fixture.current + ':postgres']), inferredLinks: [],
+      members: expect.arrayContaining([fixture.sqliteClaim, fixture.postgresClaim]), inferredLinks: [],
     })])
     expect(data.gaps).toBe(1)
     expect(data.evidence).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: fixture.previous, provenance: expect.objectContaining({ source: 'capture', actor: 'user', session: 'storage-session', sourceId: 'one', sequence: 1, event: 'turn.start' }) }),
-      expect.objectContaining({ id: fixture.current + ':postgres', attributedTo: 'user', provenance: expect.objectContaining({ source: 'synthesis', actor: 'model' }) }),
+      expect.objectContaining({ id: fixture.postgresClaim, attributedTo: 'user', provenance: expect.objectContaining({ source: 'synthesis', actor: 'model' }) }),
       expect.objectContaining({ id: fixture.image.id, provenance: expect.objectContaining({ source: 'attachment', actor: 'model' }) }),
     ]))
     expect(html).toContain('<dt>Actor</dt><dd>user</dd>')
@@ -157,18 +162,18 @@ test('a date selection uses cited observation time and omits relationships with 
   try {
     const output = publication.parse(fixture.export({ topic: 'Storage', from: fixture.now, to: fixture.now }))
     const data = JSON.parse(readFileSync(join(output.path, 'history.json'), 'utf8'))
-    expect(data.entries.map((entry: { id: string; at: number }) => [entry.id, entry.at])).toEqual([[fixture.current + ':postgres', fixture.now]])
+    expect(data.entries.map((entry: { id: string; at: number }) => [entry.id, entry.at])).toEqual([[fixture.postgresClaim, fixture.now]])
     expect(data.edges).toEqual([])
-    expect(data.omissions).toContain('Relationship endpoint omitted: ' + fixture.current + ':postgres → ' + fixture.current + ':sqlite')
+    expect(data.omissions).toContain('Relationship endpoint omitted: ' + fixture.postgresClaim + ' → ' + fixture.sqliteClaim)
     expect(data.omissions).toContain('Revision omitted: ' + fixture.correction.id)
     expect(JSON.stringify(data.evidence)).not.toContain('We chose SQLite for offline storage.')
     expect(data.media).toEqual([])
     const earlier = publication.parse(fixture.export({ topic: 'Storage', from: fixture.now - 1000, to: fixture.now - 1000 }))
     const earlierData: ArtifactData = JSON.parse(readFileSync(join(earlier.path, 'history.json'), 'utf8'))
-    expect(earlierData.entries.map(entry => [entry.id, entry.at])).toEqual([[fixture.current + ':sqlite', fixture.now - 1000]])
-    const scopedEpisode = fixture.read({ id: 'episode:' + fixture.current + ':postgres', scope: { from: fixture.now, to: fixture.now } })
+    expect(earlierData.entries.map(entry => [entry.id, entry.at])).toEqual([[fixture.sqliteClaim, fixture.now - 1000]])
+    const scopedEpisode = fixture.read({ id: 'episode:' + fixture.postgresClaim, scope: { from: fixture.now, to: fixture.now } })
     expect(scopedEpisode).toMatchObject({
-      members: [{ id: fixture.current + ':postgres', effectiveText: 'Adopted PostgreSQL.', revisions: [] }],
+      members: [{ id: fixture.postgresClaim, effectiveText: 'Adopted PostgreSQL.', revisions: [] }],
       relationships: [], scopeOmitted: true,
     })
     expect(JSON.stringify(scopedEpisode)).not.toContain('Adopted SQLite.')
@@ -191,7 +196,6 @@ test('an export preserves proposal, trial, adoption, reversal, abandonment, and 
     ['revisit', 'revisited', 'We reopened the SQLite evaluation without approving a new choice.'],
   ] as const
   try {
-    archive.configure({ automaticRequestsPerDay: 2 })
     const captures: IncomingEvidence[] = events.map(([key, _status, text], index) => ({
       ...context, kind: key === 'revisit' ? 'turn.complete' : 'session.append', sourceId: key,
       observedAt: start + index, sequence: index + 1, text, path: undefined,
@@ -210,17 +214,15 @@ test('an export preserves proposal, trial, adoption, reversal, abandonment, and 
       { from: 'replacement', to: 'adoption', type: 'supersedes', evidence: claims[3].evidence },
       { from: 'abandonment', to: 'replacement', type: 'abandons', evidence: claims[4].evidence },
     ]
-    const token = z.object({ token: z.uuid() })
-    const lease = token.parse(archive.synthesize({ action: 'acquire' }))
-    const completion = token.parse(archive.synthesize({ action: 'classify', token: lease.token, label: 'decision activity' }))
-    expect(archive.synthesize({ action: 'finish', token: completion.token, text: JSON.stringify({ claims, relationships }) }))
-      .toEqual({ state: 'done', claims: events.length })
+    const decided = z.object({ state: z.literal('done'), claims: z.array(z.string()).length(events.length) }).parse(archive.decide(
+      archive.bind({ ...context, toolUseId: 'decide', operation: 'record_decisions' }), { claims, relationships },
+    ))
+    const claimId = (key: string) => z.string().parse(decided.claims[claims.findIndex(claim => claim.key === key)])
     const binding = archive.bind({ ...context, toolUseId: 'export', operation: 'generate_artifact' })
     const output = publication.parse(archive.artifact(binding, { topic: 'Storage' }))
     const data: ArtifactData = JSON.parse(readFileSync(join(output.path, 'history.json'), 'utf8'))
-    const anchor = references.get('revisit') + ':'
     expect(data.entries.map(({ id, at, status, reason }) => ({ id, at, status, reason }))).toEqual(
-      claims.map((claim, index) => ({ id: anchor + claim.key, at: start + index, status: claim.status,
+      claims.map((claim, index) => ({ id: claimId(claim.key), at: start + index, status: claim.status,
         reason: claim.rationale?.text ?? null })),
     )
     for (const [index, claim] of claims.entries()) {
@@ -229,7 +231,7 @@ test('an export preserves proposal, trial, adoption, reversal, abandonment, and 
       expect(data.evidence.find(item => item.id === citation.evidenceId)?.text).toBe(citation.quote)
     }
     expect(data.edges.map(({ from, to, type, evidence }) => ({ from, to, type, evidence }))).toEqual(
-      relationships.map(edge => ({ ...edge, from: anchor + edge.from, to: anchor + edge.to,
+      relationships.map(edge => ({ ...edge, from: claimId(edge.from), to: claimId(edge.to),
         evidence: edge.evidence.map(citation => citation.evidenceId) })),
     )
     expect(data.omissions).toEqual([])
@@ -298,5 +300,38 @@ test('a bounded export ignores 10,000 unrelated observations across linked workt
     }
   } finally {
     rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('an export without a limit reads the whole selected range, and a limit says what it left out', () => {
+  const projectRoot = realpathSync(mkdtempSync(join(tmpdir(), 'historian-whole-range-')))
+  const archive = openArchive(join(projectRoot, 'archive'), resolveProject(projectRoot))
+  const publication = z.object({ path: z.string() })
+  const bind = (operation: 'record_note' | 'generate_artifact') =>
+    archive.bind({ projectRoot, sessionId: 'long-session', toolUseId: crypto.randomUUID(), operation })
+  try {
+    // More notes than three pages of the lookup hold.
+    for (let index = 0; index < 230; index++) archive.record('record_note', bind('record_note'), 'Step ' + index + ' of the long build.', { now: Date.now() - 230 + index })
+    const read = (input: object) => {
+      const data: ArtifactData = JSON.parse(readFileSync(join(publication.parse(archive.artifact(bind('generate_artifact'), input)).path, 'history.json'), 'utf8'))
+      return data
+    }
+    // Routine activity nobody cited is counted, not listed.
+    expect(archive.capture(captureBatch.parse({ events: [1, 2, 3].map(sequence => ({
+      projectRoot, sessionId: 'long-session', sourceId: 'routine-' + sequence, sequence, kind: 'tool.call', actor: 'tool', tool: 'test', outcome: 'success', observedAt: Date.now(),
+    })) }).events)).toBe(3)
+    const whole = read({})
+    expect(whole.entries).toHaveLength(230)
+    expect(whole.omissions).toEqual(['Captured activity not listed: 3 records that no decision or note cites. The timeline and build guide cover them.'])
+    expect(whole.entries.at(0)?.text).toBe('Step 0 of the long build.')
+    expect(whole.entries.at(-1)?.text).toBe('Step 229 of the long build.')
+    expect(whole.omissions.filter(item => item.startsWith('Selection limit'))).toEqual([])
+    const latest = read({ limit: 20 })
+    expect(latest.entries.filter(entry => entry.kind === 'note').map(entry => entry.text)).toEqual(Array.from({ length: 17 }, (_unused, index) => `Step ${213 + index} of the long build.`))
+    expect(latest.entries.filter(entry => entry.kind === 'observation')).toHaveLength(3)
+    expect(latest.omissions).toContain('Selection limit reached: the latest 20 records are shown')
+  } finally {
+    archive.close()
+    rmSync(projectRoot, { recursive: true, force: true })
   }
 })

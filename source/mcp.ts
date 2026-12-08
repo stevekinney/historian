@@ -7,6 +7,8 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import manifest from '../plugin/.claude-plugin/plugin.json' with { type: 'json' }
 import { openArchive, operation } from './archive.ts'
+import { decisionGuidance } from './decision-evidence.ts'
+import { decisionsInput } from './synthesis.ts'
 import { eventFilters, eventSelection } from './event-index.ts'
 import { artifactInput } from './artifact-snapshot.ts'
 import { registerCodexTimeline } from './codex-timeline.ts'
@@ -130,6 +132,12 @@ export async function serveHistorian(dataDirectory: string, profile: 'owner' | '
     }, ({ historianBinding, ...review }) => invoke('record_process_review', historianBinding,
       (archive, token) => archive.recordProcessReview(token, processReviewInput.parse(review))))
   }
+  server.registerTool('record_decisions', {
+    description: 'Record the decisions and experiments you found in the project record, when the user asks for a retrospective or decision map. Each claim has key, topic, statement, status (proposed, tried, adopted, rejected, abandoned, revisited, outcome, uncertain), attribution (user, agent, model, tool, host, unknown), confidence (explicit, inferred), evidence and rationale (or null). Each citation has evidenceId, an event ID from search_events or a record ID from search_history, and quote, at least eight characters copied exactly from that event as get_event returned it. A relationship connects two claim keys with type supports, contradicts, supersedes, abandons or illustrates, and its own evidence. Quote from the title, body or output of the event. Words quoted from the answer to a question belong to the user, words from the output of a command belong to the tool, and the rest belong to the actor of the event. A claim already recorded with the same statement, status and sources is skipped and counted in duplicates, and a relationship that names a skipped claim is left out and counted in unlinked. An invalid citation rejects the whole call and records nothing. ' + decisionGuidance,
+    annotations: writeAnnotations,
+    inputSchema: { ...decisionsInput.shape, historianBinding: binding },
+  }, ({ historianBinding, ...decisions }) => invoke('record_decisions', historianBinding,
+    (archive, token) => archive.decide(token, decisions)))
   server.registerTool('record_note', {
     description: 'Record a short project history note and return its host attribution.',
     annotations: writeAnnotations,
@@ -185,7 +193,7 @@ export async function serveHistorian(dataDirectory: string, profile: 'owner' | '
     }, ({ historianBinding, ...selection }) => invoke('get_history', historianBinding,
       (archive, token) => archive.read('get_history', token, selection)))
     server.registerTool('generate_artifact', {
-      description: 'Preview or publish an offline bundle. Kinds timeline, guide and obstacles are built from the full record of events and accept from, to, session, repository and branch. Kinds retrospective and decision-map are built from notes and decisions. Set includeImages explicitly and use snapshot to replay a frozen export.',
+      description: 'Preview or publish an offline bundle. Kinds timeline, guide and obstacles are built from the full record of events and accept from, to, session, repository and branch. Kinds retrospective and decision-map are built from notes and decisions: without limit they hold every decision, note and image in the selection with the activity those cite, and with limit they hold the latest records of every kind. Set includeImages explicitly and use snapshot to replay a frozen export.',
       inputSchema: { ...artifactInput.shape, historianBinding: binding, open: z.boolean().optional() },
     }, ({ historianBinding, open, ...selection }) => invoke('generate_artifact', historianBinding,
       async (archive, token) => {

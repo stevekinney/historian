@@ -13,7 +13,6 @@ export function exportFixture() {
   const projectRoot = join(directory, 'project')
   mkdirSync(projectRoot)
   const archive = openArchive(join(directory, 'archive'), resolveProject(projectRoot))
-  archive.configure({ automaticRequestsPerDay: 2 })
   const now = Date.now()
   const oldText = 'We chose SQLite for offline storage.'
   const newText = 'We switched to PostgreSQL after starting shared hosting. <script>fixture()</script> /Users/example/secret'
@@ -28,34 +27,31 @@ export function exportFixture() {
   const previous = archive.history().find(row => 'sourceId' in row.receipt && row.receipt.sourceId === 'one')?.receipt.id
   const current = archive.history().find(row => 'sourceId' in row.receipt && row.receipt.sourceId === 'two')?.receipt.id
   assert(previous && current)
-  const protocol = z.object({ state: z.string(), token: z.uuid() })
-  const leased = protocol.parse(archive.synthesize({ action: 'acquire' }))
-  const completion = protocol.parse(archive.synthesize({ action: 'classify', token: leased.token, label: 'decision activity' }))
   const previousCitation = { evidenceId: previous, quote: 'We chose SQLite for offline storage.' }
   const currentCitation = { evidenceId: current, quote: 'We switched to PostgreSQL after starting shared hosting.' }
   const claims = [
     { key: 'sqlite', topic: 'Storage', statement: 'Adopted SQLite.', status: 'adopted', attribution: 'user', confidence: 'explicit', evidence: [previousCitation], rationale: null },
     { key: 'postgres', topic: 'Storage', statement: 'Adopted PostgreSQL.', status: 'adopted', attribution: 'user', confidence: 'explicit', evidence: [currentCitation], rationale: { text: 'Shared hosting started.', evidence: [currentCitation] } },
   ]
-  assert.deepEqual(archive.synthesize({
-    action: 'finish', token: completion.token, text: JSON.stringify({
-      claims, relationships: [{ from: 'postgres', to: 'sqlite', type: 'supersedes', evidence: [currentCitation] }],
-    }),
-  }), { state: 'done', claims: 2 })
+  const decided = z.object({ state: z.literal('done'), claims: z.tuple([z.string(), z.string()]) }).parse(archive.decide(
+    archive.bind({ projectRoot, sessionId: context.sessionId, toolUseId: crypto.randomUUID(), operation: 'record_decisions' }),
+    { claims, relationships: [{ from: 'postgres', to: 'sqlite', type: 'supersedes', evidence: [currentCitation] }] },
+  ))
+  const [sqliteClaim, postgresClaim] = decided.claims
   function binding(operation: 'record_note' | 'save_image' | 'generate_artifact' | 'get_history') {
     return archive.bind({ projectRoot, sessionId: context.sessionId, toolUseId: crypto.randomUUID(), operation })
   }
   const correction = archive.record('record_note', binding('record_note'), 'Clarification. PostgreSQL is for shared hosting only.', {
-    now: now + 1000, metadata: { kind: 'correction', amends: current + ':postgres', evidenceIds: [current] },
+    now: now + 1000, metadata: { kind: 'correction', amends: postgresClaim, evidenceIds: [current] },
   })
   const png = new PNG({ width: 2, height: 1 })
   png.data.fill(255)
   const imagePath = join(projectRoot, 'figure.png')
   writeFileSync(imagePath, PNG.sync.write(png))
-  const image = archive.record('save_image', binding('save_image'), 'figure.png', { metadata: { anchor: current + ':postgres' } })
+  const image = archive.record('save_image', binding('save_image'), 'figure.png', { metadata: { anchor: postgresClaim } })
   rmSync(imagePath)
   return {
-    projectRoot, previous, current, now, image, correction,
+    projectRoot, previous, current, now, image, correction, sqliteClaim, postgresClaim,
     export(selection: Record<string, unknown>) {
       return archive.artifact(binding('generate_artifact'), selection)
     },

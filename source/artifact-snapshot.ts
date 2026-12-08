@@ -4,10 +4,13 @@ import { basename } from 'node:path'
 import { z } from 'zod'
 import { excerpt } from '../plugin/hooks/capture-policy.ts'
 import { recordKinds } from './record-artifact.ts'
-import { effectiveRevision, getHistory, historyFilters, historyReferenceInScope, recordProvenance, searchHistory } from './history-lookup.ts'
+import { activityInScope, effectiveRevision, getHistory, historyFilters, historyReferenceInScope, recordProvenance, searchHistory } from './history-lookup.ts'
 
 export const artifactInput = historyFilters.omit({ offset: true }).extend({
   kind: z.enum(['retrospective', 'decision-map', ...recordKinds]).default('retrospective'),
+  // Without a limit an export holds every decision, note and image in the selected range, with the activity they
+  // cite. A limit asks instead for the latest records of every kind, captured activity included.
+  limit: historyFilters.shape.limit.unwrap().optional(),
   repository: z.string().min(1).max(4096).optional(),
   branch: z.string().min(1).max(256).optional(),
   includeImages: z.boolean().default(false),
@@ -33,7 +36,7 @@ type Provenance = ReturnType<typeof recordProvenance>
 export type ArtifactEvidence = { id: string; text: string; provenance: Provenance; attributedTo: string | null }
 export type ArtifactData = {
   kind: 'retrospective' | 'decision-map'; entries: ArtifactEntry[]; edges: ArtifactEdge[]; episodes: ArtifactEpisode[]
-  evidence: ArtifactEvidence[]; omissions: string[]; gaps: number; pending: number
+  evidence: ArtifactEvidence[]; omissions: string[]; gaps: number
   media: Omit<Media, 'bytes'>[]
 }
 
@@ -82,14 +85,26 @@ function groupEpisodes(entries: ArtifactEntry[], edges: ArtifactEdge[], claims: 
   return episodes
 }
 
+/** The most decisions, notes and images one retrospective or decision map holds. A larger selection says that it was cut. */
+export const maximumEntries = 2000
+
 /** Selects the story and its bounded closure using the caller's SQLite snapshot. */
 export function artifactSnapshot(database: Database, input: ArtifactInput, page = { offset: 0, decisionsOnly: false }) {
-  const scale = searchHistory(database, { ...input, offset: page.offset }, page.decisionsOnly)
+  const pageSize = historyFilters.shape.limit.unwrap().maxValue ?? 100
+  const whole = input.limit === undefined
+  const first = searchHistory(database, { ...input, limit: input.limit ?? pageSize, offset: page.offset }, page.decisionsOnly, whole)
+  const scale = { matches: [...first.matches], nextOffset: first.nextOffset }
+  // An export without a limit follows every page, up to a stated bound that keeps one file readable.
+  while (whole && scale.nextOffset !== null && scale.matches.length < maximumEntries) {
+    const next = searchHistory(database, { ...input, limit: pageSize, offset: scale.nextOffset }, page.decisionsOnly, whole)
+    scale.matches.push(...next.matches)
+    scale.nextOffset = next.nextOffset
+  }
   const selected = [...scale.matches].reverse()
   const selectedIds = new Set(selected.map(row => row.id))
   const evidence = new Map<string, ArtifactEvidence>()
   const omissions = new Set<string>()
-  if (scale.nextOffset !== null) omissions.add('Selection limit reached')
+  if (scale.nextOffset !== null) omissions.add(`Selection limit reached: the latest ${scale.matches.length} records are shown`)
   const media = new Map<string, Media>()
   const edges = new Map<string, ArtifactEdge>()
   const claims = new Map<string, { topic: string; evidence: Citation[] }>()
@@ -193,14 +208,17 @@ export function artifactSnapshot(database: Database, input: ArtifactInput, page 
         .filter(id => media.has(id)),
     })
   }
+  if (whole && !input.topic && !input.status && !input.query) {
+    const unlisted = activityInScope(database, input).filter(id => !evidence.has(id)).length
+    if (unlisted) omissions.add(`Captured activity not listed: ${unlisted} records that no decision or note cites. The timeline and build guide cover them.`)
+  }
   const gaps = database.query<{ lost: number }, []>('SELECT lost FROM capture_health WHERE id = 1').get()?.lost ?? 0
-  const pending = database.query<{ count: number }, []>("SELECT count(*) AS count FROM synthesis_jobs WHERE status = 'pending'").get()?.count ?? 0
   const files = [...media.values()]
   const relationships = [...edges.values()]
   const data: ArtifactData = {
     kind: input.kind === 'decision-map' ? 'decision-map' : 'retrospective', entries, edges: relationships, episodes: groupEpisodes(entries, relationships, claims, evidence),
     evidence: [...evidence.values()],
-    omissions: [...omissions], gaps, pending, media: files.map(({ bytes: _bytes, ...metadata }) => metadata),
+    omissions: [...omissions], gaps, media: files.map(({ bytes: _bytes, ...metadata }) => metadata),
   }
   return { data, files, nextOffset: scale.nextOffset }
 }

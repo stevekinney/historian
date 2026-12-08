@@ -56,7 +56,7 @@ try {
   try {
     using database = new Database(archiveFilename(data, identity.archiveId))
     database.exec(`CREATE TABLE volume_pressure (bytes BLOB);
-      CREATE TRIGGER pressure BEFORE INSERT ON synthesis_jobs BEGIN
+      CREATE TRIGGER pressure AFTER INSERT ON observations BEGIN
         INSERT INTO volume_pressure VALUES (zeroblob(${bytesRequired}));
       END;`)
     const filler = join(volume, 'filler')
@@ -78,12 +78,10 @@ try {
     assert.equal(refused.stdout.toString(), '')
     assert.equal(refused.stderr.toString().trim(), 'historian_capture_write_failed')
     assert.equal(archive.status().observations, 0)
-    assert.equal(archive.status().pending, 0)
     rmSync(filler)
     const recovered = write()
     assert.equal(recovered.exitCode, 0, recovered.stderr.toString())
     assert.equal(archive.status().observations, 1)
-    assert.equal(archive.status().pending, 1)
     console.log('ENOSPC on a disposable 32 MiB volume. The packaged writer preserved atomicity and recovered after freeing space.')
   } finally {
     archive.close()

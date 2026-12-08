@@ -98,10 +98,9 @@ export const capturedReceiptSchema = databaseEvidence.extend({
 export const captureSettings = z.strictObject({
   excerptBytes: z.number().int().min(0).max(maximumExcerptBytes).optional(),
   excludedPaths: z.array(z.string().max(256).refine(path => evidencePath('/', path) === path)).max(32).optional(),
-  automaticRequestsPerDay: z.number().int().min(0).max(1000).optional(),
 })
 
-export const legacyCaptureDefaults = { excerptBytes: maximumExcerptBytes, excludedPaths: [] as string[], automaticRequestsPerDay: 20 }
+export const legacyCaptureDefaults = { excerptBytes: maximumExcerptBytes, excludedPaths: [] as string[] }
 
 export const captureSettingsAction = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('read') }),

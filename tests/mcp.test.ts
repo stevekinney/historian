@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { Database } from 'bun:sqlite'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -8,6 +9,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { PNG } from 'pngjs'
 import { z } from 'zod'
 import { openArchive, operation } from '../source/archive'
+import { archiveFilename } from '../source/archive-storage'
 import { captureBatch } from '../source/capture-record'
 import { resolveProject } from '../source/project-identity'
 
@@ -62,10 +64,13 @@ test('stdio writes scoped notes and retains amendments and linked images', () =>
   withStdio(async ({ project, foreign, client, binding, call }) => {
     const listed = await client.listTools()
     expect(listed.tools.map(tool => tool.name)).toEqual([
-      'record_process_review', 'record_note', 'save_image', 'search_history', 'search_events', 'get_event', 'get_history', 'generate_artifact',
+      'record_process_review', 'record_decisions', 'record_note', 'save_image', 'search_history', 'search_events', 'get_event', 'get_history', 'generate_artifact',
       'list_process_experiments', 'get_usage',
     ])
     expect(listed.tools.find(tool => tool.name === 'get_history')?.annotations?.readOnlyHint).toBe(true)
+    // An export asked for without a limit covers the whole selection, so the tool must not supply one.
+    expect(z.object({ properties: z.object({ limit: z.object({ default: z.unknown().optional() }) }) })
+      .parse(listed.tools.find(tool => tool.name === 'generate_artifact')?.inputSchema).properties.limit.default).toBeUndefined()
     expect(listed.tools.find(tool => tool.name === 'get_usage')?.annotations?.readOnlyHint).toBe(true)
     const usage = { session: 'session', from: 0, to: Date.now() }
     expect((await client.callTool({ name: 'get_usage', arguments: usage })).structuredContent)
@@ -168,7 +173,6 @@ test('an open Claude MCP connection retains evidence and accepts Codex writes af
 
 test('stdio paginates search and reopens frozen exports and cited episodes', () =>
   withStdio(async ({ archive, foreign, binding, call }) => {
-    archive.configure({ automaticRequestsPerDay: 2 })
     const request = { text: 'Pick SQLite for offline history.' }
     const recordedAt = Date.now() - 1
     const first = archive.record('record_note', binding('record_note'), request.text, { now: recordedAt })
@@ -188,16 +192,14 @@ test('stdio paginates search and reopens frozen exports and cited episodes', () 
     const manifestId = z.object({ manifestId: z.string().regex(/^[a-f0-9]{64}$/) }).parse(exported).manifestId
     expect((await call('generate_artifact', { snapshot: manifestId })).structuredContent).toEqual(exported)
 
-    const token = z.object({ token: z.uuid() })
-    const lease = token.parse(archive.synthesize({ action: 'acquire' }))
-    const completion = token.parse(archive.synthesize({ action: 'classify', token: lease.token, label: 'decision activity' }))
-    expect(archive.synthesize({ action: 'finish', token: completion.token, text: JSON.stringify({
+    const decided = z.object({ state: z.literal('done'), claims: z.tuple([z.string()]), duplicates: z.literal(0) }).parse((await call('record_decisions', {
       claims: [{ key: 'storage', topic: 'Storage', statement: request.text, status: 'adopted', attribution: 'model', confidence: 'explicit',
         evidence: [{ evidenceId: first.id, quote: request.text }], rationale: null }], relationships: [],
-    }) })).toEqual({ state: 'done', claims: 1 })
-    const episodeId = 'episode:' + first.id + ':storage'
+    })).structuredContent)
+    const [claimId] = decided.claims
+    const episodeId = 'episode:' + claimId
     expect((await call('get_history', { id: episodeId, evidenceDepth: 1 })).structuredContent).toMatchObject({
-      id: episodeId, kind: 'episode', members: [{ id: first.id + ':storage', provenance: { source: 'synthesis', actor: 'model' } }],
+      id: episodeId, kind: 'episode', members: [{ id: claimId, provenance: { source: 'synthesis', actor: 'model' } }],
       evidence: [{ id: first.id, provenance: { source: 'note', actor: 'model' } }],
     })
     const scoped = { scope: { from: recordedAt, to: recordedAt } }
@@ -310,33 +312,37 @@ test('re-extracting the same cited assertion honors its owner correction across 
   })
   const text = 'We chose SQLite for offline history. We chose SQLite snapshots for portability.'
   const correction = 'SQLite is only approved for offline test history.'
-  const token = z.object({ token: z.uuid() })
+  const accepted = z.object({ state: z.literal('done'), claims: z.array(z.string()), duplicates: z.number() })
   try {
-    archive.configure({ automaticRequestsPerDay: 4 })
     const original = archive.record('record_note', binding('record_note'), text)
     const old = { key: 'offline', topic: 'Storage', statement: 'SQLite was approved for offline history.', status: 'adopted',
       attribution: 'model', confidence: 'explicit', evidence: [{ evidenceId: original.id, quote: 'We chose SQLite for offline history.' }],
       rationale: null }
-    const extract = (claims: unknown[]) => {
-      const lease = token.parse(archive.synthesize({ action: 'acquire' }))
-      const completion = token.parse(archive.synthesize({ action: 'classify', token: lease.token, label: 'decision activity' }))
-      expect(archive.synthesize({ action: 'finish', token: completion.token, text: JSON.stringify({ claims, relationships: [] }) }))
-        .toEqual({ state: 'done', claims: claims.length })
-    }
-    extract([old])
+    const extract = (claims: unknown[]) => accepted.parse(archive.decide(binding('record_decisions'), { claims, relationships: [] }))
+    const [oldId] = extract([old]).claims
     const amendment = archive.record('record_note', binding('record_note'), correction, {
-      actor: 'user', metadata: { kind: 'correction', amends: original.id + ':' + old.key },
+      actor: 'user', metadata: { kind: 'correction', amends: z.string().parse(oldId) },
     })
     const replay = { ...old, key: 'replay', evidence: [{ evidenceId: original.id, quote: 'SQLite for offline history.' }] }
     const separate = { ...old, key: 'snapshots', statement: 'SQLite snapshots were approved for portability.',
       evidence: [{ evidenceId: original.id, quote: 'We chose SQLite snapshots for portability.' }] }
-    extract([replay, separate])
-    const id = amendment.id + ':' + replay.key
+    // An archive written before decisions were recorded on request can hold the same assertion twice.
+    const repeated = randomUUID()
+    {
+      using database = new Database(archiveFilename(join(project, 'archive'), resolveProject(project).archiveId))
+      database.run('INSERT INTO synthesis_result VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [repeated, 'repeated', 'earlier-model', 'earlier-recipe', 'decision activity', JSON.stringify({ claims: [replay], relationships: [] }), Date.now()])
+      database.run('INSERT INTO synthesis_result_source VALUES (?, ?, ?, ?)', [repeated, JSON.stringify([original.id]), Date.now(), Date.now()])
+    }
+    const again = extract([replay, separate])
+    expect(again.duplicates).toBe(1)
+    expect(again.claims).toHaveLength(1)
+    const id = repeated + ':' + replay.key
     expect(archive.read('get_history', binding('get_history'), { id })).toMatchObject({
       text: old.statement, effectiveText: correction,
       revisions: [{ receipt: { id: amendment.id, actor: 'user' }, text: correction }],
     })
-    const otherId = amendment.id + ':' + separate.key
+    const otherId = z.string().parse(again.claims[0])
     expect(archive.read('get_history', binding('get_history'), { id: otherId })).toMatchObject({
       effectiveText: separate.statement, revisions: [],
     })

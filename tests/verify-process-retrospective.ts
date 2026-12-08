@@ -38,7 +38,6 @@ const trials = [
 const expected = new Map<string, (typeof trials)[number] & { outcomeIds: string[] }>()
 let seedReviewId = ''
 try {
-  archive.configure({ automaticRequestsPerDay: 0 })
   for (const [index, [key, sessionId, text]] of notes.entries()) {
     const binding = archive.bind({ projectRoot: project, sessionId, toolUseId: key, operation: 'record_note' })
     const recordedAt = key === 'private' ? to + 1000 : from + index * 1000
@@ -138,7 +137,6 @@ assert(report.experiments.every(item => item.evidenceIds.every(value => included
 assert(!transcript.includes('PRIVATE-SHAPE-761'), 'Private excluded evidence entered the review')
 const after = openArchive(data, resolveProject(project))
 try {
-  assert.equal(after.status().pending, notes.length, 'Process review queued itself for synthesis')
   assert(!after.history().some(row => 'sourceId' in row.receipt && row.receipt.kind === 'turn.start'), 'Process review entered its own history')
   const list = z.object({ reviews: z.array(z.object({ id })).length(2) }).parse(
     after.pane({ limit: 5, offset: 0 }, false, undefined, { action: 'list', offset: 0 }),

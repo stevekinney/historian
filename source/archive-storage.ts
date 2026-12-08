@@ -66,6 +66,48 @@ export class Database implements Disposable {
   }
 }
 
+const decisionTables = `
+  CREATE TABLE synthesis_result (
+    observation_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE, model TEXT NOT NULL, recipe TEXT NOT NULL,
+    label TEXT NOT NULL, result TEXT NOT NULL, recorded_at INTEGER NOT NULL
+  );
+  CREATE TABLE synthesis_usage (
+    observation_id TEXT PRIMARY KEY REFERENCES synthesis_result(observation_id) ON DELETE CASCADE, usage TEXT NOT NULL
+  );
+  CREATE TABLE synthesis_result_source (
+    observation_id TEXT PRIMARY KEY REFERENCES synthesis_result(observation_id) ON DELETE CASCADE,
+    evidence_ids TEXT NOT NULL, first_observed_at INTEGER NOT NULL, last_observed_at INTEGER NOT NULL
+  );
+`
+
+/**
+ * Moves an archive to schema 3: decisions are recorded on request, so the per-turn job queue, its leases and its
+ * daily budgets are dropped. Decisions already recorded are kept. Their table loses its link to the queue first,
+ * because dropping the queue with that link in place would delete them.
+ */
+function retireSynthesisQueue(database: Database) {
+  database.transaction(() => {
+    // Another process may have migrated between the first read of the version and this lock.
+    if (database.query<{ user_version: number }, []>('PRAGMA user_version').get()?.user_version === 3) return
+    const exists = (table: string) => database.query('SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?').get('table', table) !== null
+    const count = (table: string) => database.query<{ rows: number }, []>(`SELECT count(*) AS rows FROM ${table}`).get()?.rows ?? 0
+    const kept = ['synthesis_result', 'synthesis_usage', 'synthesis_result_source'].filter(exists)
+    const before = kept.map(count)
+    for (const table of kept) database.exec(`CREATE TABLE kept_${table} AS SELECT * FROM ${table}`)
+    for (const table of [
+      'synthesis_usage', 'synthesis_result_source', 'synthesis_result', 'synthesis_lease', 'synthesis_attempt',
+      'synthesis_failure', 'synthesis_budget', 'synthesis_owner_budget', 'synthesis_jobs',
+    ]) database.exec(`DROP TABLE IF EXISTS ${table}`)
+    database.exec(decisionTables)
+    // Parents before children, so each copied row finds the decision set it belongs to.
+    for (const table of ['synthesis_result', 'synthesis_usage', 'synthesis_result_source'].filter(table => kept.includes(table))) {
+      database.exec(`INSERT INTO ${table} SELECT * FROM kept_${table}; DROP TABLE kept_${table}`)
+    }
+    if (kept.some((table, index) => count(table) !== before[index])) throw new Error('Archive migration would lose recorded decisions')
+    database.exec('PRAGMA user_version = 3')
+  })
+}
+
 /**
  * Says whether another connection held the lock. SQLite reports several busy conditions, such as recovering the
  * log while another process opens the same new archive. Bun names the exact one in `code` and numbers it in `errno`.
@@ -125,7 +167,7 @@ export function openArchiveDatabase(dataDirectory: string, archiveId: string) {
           id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL
         );
         -- Persist the new archive's opt-in policy so old settings can retain their effective allowance.
-        INSERT OR IGNORE INTO capture_settings VALUES (1, '{"automaticRequestsPerDay":0}');
+        INSERT OR IGNORE INTO capture_settings VALUES (1, '{}');
         CREATE TABLE IF NOT EXISTS capture_health (
           id INTEGER PRIMARY KEY CHECK (id = 1), lost INTEGER NOT NULL DEFAULT 0,
           last_failure_at INTEGER
@@ -150,15 +192,11 @@ export function openArchiveDatabase(dataDirectory: string, archiveId: string) {
           observation_id TEXT NOT NULL REFERENCES observations(id) ON DELETE CASCADE,
           PRIMARY KEY (operation, retry_key)
         );
-        CREATE TABLE IF NOT EXISTS synthesis_jobs (
-          observation_id TEXT PRIMARY KEY REFERENCES observations(id) ON DELETE CASCADE,
-          status TEXT NOT NULL DEFAULT 'pending'
-        );
         PRAGMA user_version = 1;
         COMMIT;
       `)
-    } else if (version !== 1 && version !== 2) throw new Error('Unsupported archive schema')
-    if (version !== 2) {
+    } else if (version !== 1 && version !== 2 && version !== 3) throw new Error('Unsupported archive schema')
+    if (version !== 2 && version !== 3) {
       database.transaction(() => database.exec(`
         CREATE TABLE IF NOT EXISTS capture_losses (
           session_id TEXT NOT NULL, kind TEXT NOT NULL, source_id TEXT NOT NULL,
@@ -169,6 +207,7 @@ export function openArchiveDatabase(dataDirectory: string, archiveId: string) {
         PRAGMA user_version = 2;
       `))
     }
+    if (version !== 3) retireSynthesisQueue(database)
     return database
   } catch (error) {
     database.close()
@@ -178,7 +217,9 @@ export function openArchiveDatabase(dataDirectory: string, archiveId: string) {
 
 export function readCaptureSettings(database: Database) {
   const row = database.query<{ value: string }, []>('SELECT value FROM capture_settings WHERE id = 1').get()
-  return { ...legacyCaptureDefaults, ...captureSettings.parse(JSON.parse(row?.value ?? '{}')) }
+  // Settings saved before decisions moved to on-request recording still carry the retired daily allowance.
+  const { automaticRequestsPerDay: _retired, ...stored } = JSON.parse(row?.value ?? '{}')
+  return { ...legacyCaptureDefaults, ...captureSettings.parse(stored) }
 }
 
 export function writeCapture(database: Database, identity: ProjectIdentity, events: IncomingEvidence[], dropped = 0, now = Date.now(), losses: CaptureLoss[] = []) {
@@ -188,7 +229,6 @@ export function writeCapture(database: Database, identity: ProjectIdentity, even
     const saveObservation = database.prepare(`
         INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
         ON CONFLICT (session_id, tool_use_id) DO NOTHING`)
-    const enqueueSynthesis = database.prepare('INSERT INTO synthesis_jobs (observation_id) VALUES (?)')
     let inserted = 0
     for (const event of events) {
       const path = event.path
@@ -204,10 +244,6 @@ export function writeCapture(database: Database, identity: ProjectIdentity, even
       const result = saveObservation.run(receipt.id, event.sessionId, deduplicationKey, '', now, JSON.stringify(receipt), null)
       if (!result.changes) continue
       inserted++
-      if (event.kind === 'turn.complete' && event.outcome === 'completed' && text &&
-          (!event.captureMode || event.captureMode === 'mod')) {
-        enqueueSynthesis.run(receipt.id)
-      }
     }
     if (losses.length) {
       const saveLoss = database.prepare(`INSERT OR IGNORE INTO capture_losses

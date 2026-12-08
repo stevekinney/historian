@@ -49,23 +49,6 @@ if (process.argv[2] === 'runtime') {
   } finally {
     archive.close()
   }
-} else if (process.argv[2] === 'synthesize') {
-  if (!captureEnabled('mod')) {
-    console.log(JSON.stringify({ state: 'idle' }))
-    process.exit(0)
-  }
-  try {
-    const input = z.object({ projectRoot: z.string(), command: z.unknown() }).parse(await readEnvelope(524_288))
-    const archive = openArchive(dataDirectory, resolveProject(input.projectRoot, dataDirectory))
-    try {
-      console.log(JSON.stringify(archive.synthesize(input.command)))
-    } finally {
-      archive.close()
-    }
-  } catch {
-    console.error('historian_synthesis_worker_failed')
-    process.exitCode = 1
-  }
 } else if (process.argv[2] === 'pane') {
   try {
     const input = z.object({
@@ -84,7 +67,7 @@ if (process.argv[2] === 'runtime') {
     try {
       const result = archive.pane({ ...input.filters, limit: Math.min(input.filters.limit, 5) },
         input.decisionsOnly, input.recordId, input.process, input.settings)
-      console.log(JSON.stringify(input.settings ? { ...result, automaticSynthesisAvailable: captureEnabled('mod') } : result))
+      console.log(JSON.stringify(result))
     } finally {
       archive.close()
     }
@@ -102,15 +85,14 @@ if (process.argv[2] === 'runtime') {
     console.log(JSON.stringify(hookConfiguration(confirmation), null, 2))
     process.exit(0)
   }
-  if (command !== 'status' && command !== 'history' && command !== 'decisions' && command !== 'pause' && command !== 'resume' && command !== 'purge' && command !== 'configure' && command !== 'correct' && command !== 'authorize-synthesis' && command !== 'backfill' && command !== 'index') {
-    throw new Error('Expected hooks, status, history, decisions, pause, resume, configure <json>, correct <record-id>, authorize-synthesis <requests>, backfill <transcript-directory> [codex], index [rebuild], or purge <archive-id>')
+  if (command !== 'status' && command !== 'history' && command !== 'decisions' && command !== 'pause' && command !== 'resume' && command !== 'purge' && command !== 'configure' && command !== 'correct' && command !== 'backfill' && command !== 'index') {
+    throw new Error('Expected hooks, status, history, decisions, pause, resume, configure <json>, correct <record-id>, backfill <transcript-directory> [codex], index [rebuild], or purge <archive-id>')
   }
   const archive = openArchive(dataDirectory, resolveProject(process.cwd(), dataDirectory))
   try {
     if (command === 'pause' || command === 'resume') archive.setPaused(command === 'pause')
     if (command === 'purge') archive.purge(confirmation)
     if (command === 'configure') archive.configure(JSON.parse(confirmation ?? '{}'))
-    if (command === 'authorize-synthesis') archive.authorizeSynthesis(confirmDecimalRequests(confirmation))
     if (command === 'index') {
       console.log(JSON.stringify(archive.index(confirmation === 'rebuild'), null, 2))
     } else if (command === 'backfill') {
@@ -128,9 +110,6 @@ if (process.argv[2] === 'runtime') {
     archive.close()
   }
 } else {
-  throw new Error('Expected bind, capture, pane, preserve, serve, synthesize, or manage')
+  throw new Error('Expected bind, capture, pane, preserve, serve, or manage')
 }
 
-function confirmDecimalRequests(value: string | undefined) {
-  return value && /^(?:0|[1-9][0-9]{0,3})$/.test(value) ? Number(value) : undefined
-}

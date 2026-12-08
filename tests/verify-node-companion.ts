@@ -189,7 +189,7 @@ try {
   `).get()
   assert(counts && typeof counts.observations === 'number' && typeof counts.sessions === 'number')
   const schemaVersion = snapshot.prepare('PRAGMA user_version').get()?.user_version
-  assert(schemaVersion === 1 || schemaVersion === 2)
+  assert(schemaVersion === 1 || schemaVersion === 2 || schemaVersion === 3)
   const expected = { schemaVersion, ...counts, observations: counts.observations, sessions: counts.sessions }
   const observation = snapshot.prepare(`
     SELECT id, session_id, result FROM observations
@@ -211,7 +211,7 @@ try {
   writeFileSync(config, `model = "fixture-model"\nmodel_provider = "fixture"\n[features]\nhooks = true\n[model_providers.fixture]\nname = "Fixture"\nbase_url = "http://127.0.0.1:${address.port}/v1"\nwire_api = "responses"\n[mcp_servers.historian_node]\ncommand = ${JSON.stringify(command.command)}\nargs = ${JSON.stringify(command.args)}\n`)
   writeFileSync(join(hostEnvironment.CODEX_HOME, 'hooks.json'), JSON.stringify({ hooks: await sessionHook('codex') }))
   const codexSession = await verifyCodex(locate('codex'), expected, expectedOutcome)
-  const claudeExpected = { ...expected, schemaVersion: 2, observations: expected.observations + 2, sessions: expected.sessions + 2 }
+  const claudeExpected = { ...expected, schemaVersion: 3, observations: expected.observations + 2, sessions: expected.sessions + 2 }
   await verifyClaude(locate('claude'))
   using recorded = new DatabaseSync(archive, { readOnly: true })
   const rows = recorded.prepare(`

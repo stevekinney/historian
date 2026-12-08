@@ -9,7 +9,7 @@ const fields = { query: 'Search', topic: 'Topic', worktree: 'Worktree path', ses
 type Field = keyof typeof fields
 type Filters = Partial<Record<Field, string>>
 
-type Coverage = { paused: boolean; lost: number; pending: number; lastWrite: number | null; observations: number }
+type Coverage = { paused: boolean; lost: number; lastWrite: number | null; observations: number }
 type Entry = {
   id: string; kind: string; text: string; at: number; topic: string; status: string | null; reason?: string
   session: string; worktree: string; agent?: string | null; episode?: string; revised: boolean
@@ -29,12 +29,12 @@ type Review = {
     outcomes: { id: string; at: number; text: string }[] }[]
 }
 type ProcessWrite = ({ action: 'experiment' } & Proposal | { action: 'outcome'; experimentId: string; text: string }) & { id: string }
-type Policy = { excerptBytes: number; excludedPaths: string[]; automaticRequestsPerDay: number }
+type Policy = { excerptBytes: number; excludedPaths: string[] }
 type SettingsWrite = { action: 'configure'; policy: Partial<Policy> } | { action: 'pause'; paused: boolean }
-const settingLabels = { excludedPaths: 'Excluded paths', excerptBytes: 'Excerpt limit in bytes', automaticRequestsPerDay: 'Daily automatic request limit' }
+const settingLabels = { excludedPaths: 'Excluded paths', excerptBytes: 'Excerpt limit in bytes' }
 type Response = { archiveId: string; coverage: Coverage } &
   ({ entries: Entry[]; nextOffset: number | null } | { record: Evidence } | { review: Review } |
-    { policy: Policy; automaticSynthesisAvailable: boolean } |
+    { policy: Policy } |
     { reviews: { id: string; label: string; at: number; findings: number }[]; nextOffset: number | null })
 
 const dateLabel = (at: number) => new Date(at).toISOString().slice(0, 10)
@@ -174,7 +174,7 @@ export function registerHistoryPane(on: Parameters<Register>[0]) {
     const filterSummary = Object.entries(filters).map(([field, value]) => fields[field as Field] + ' ' + value).join(' · ')
     const heading = [
       line((root.split(/[\\/]/).filter(Boolean).at(-1) || root) + (page ? ' · ' + page.archiveId.slice(0, 8) : '')),
-      ...(coverage ? [line(`${coverage.paused ? 'Paused' : 'Capturing'} · ${coverage.observations} records · ${coverage.lost} gaps · ${coverage.pending} pending`, true)] : []),
+      ...(coverage ? [line(`${coverage.paused ? 'Paused' : 'Capturing'} · ${coverage.observations} records · ${coverage.lost} gaps`, true)] : []),
       ...(view === 'Process Review' ? [line('Saved reviews · project scope', true)] :
         view !== 'Settings' && filterSummary ? [line(filterSummary, true)] : []),
     ]
@@ -240,19 +240,15 @@ export function registerHistoryPane(on: Parameters<Register>[0]) {
       if (busy) return column([...controls, line('Loading archive settings…')])
       const settings = page && 'policy' in page ? page : undefined
       if (!settings) return column([...controls, ...(error ? [line(error)] : [])])
-      const { policy, automaticSynthesisAvailable } = settings
+      const { policy } = settings
       const configure = (patch: Partial<Policy>) => load(undefined, undefined, undefined, { action: 'configure', policy: patch })
       const field = editingSetting
       if (field) return column([...controls,
         button('cancel-setting', 'Cancel', () => { editingSetting = undefined; error = ''; return redraw() }),
         ...(error ? [line(error)] : []),
-        ...(field === 'automaticRequestsPerDay' ? [
-          line('A positive limit allows the Claude Code Mod to send selected redacted evidence, including queued evidence, to Claude.', true),
-        ] : []),
         Input({ key: 'edit-setting', label: settingLabels[field], submitLabel: 'Save', rows: field === 'excludedPaths' ? 3 : 1,
           value: field === 'excludedPaths' ? policy.excludedPaths.join('\n') : String(policy[field]),
-          placeholder: field === 'excludedPaths' ? 'One project-relative path per line' :
-            field === 'excerptBytes' ? '0 for metadata only' : '0 to turn off automatic requests',
+          placeholder: field === 'excludedPaths' ? 'One project-relative path per line' : '0 for metadata only',
           onSubmit: async value => {
             if (field === 'excludedPaths') {
               const paths = [...new Set(value.split('\n').map(path => path.trim()).filter(Boolean))]
@@ -262,7 +258,7 @@ export function registerHistoryPane(on: Parameters<Register>[0]) {
               error = 'Enter up to 32 valid project-relative paths, one per line.'
             } else {
               const input = value.trim()
-              const maximum = field === 'excerptBytes' ? maximumExcerptBytes : 1000
+              const maximum = maximumExcerptBytes
               const number = Number(input)
               if (/^\d+$/.test(input) && number <= maximum) return configure({ [field]: number })
               error = 'Enter a whole number from 0 to ' + maximum + '.'
@@ -281,11 +277,7 @@ export function registerHistoryPane(on: Parameters<Register>[0]) {
         line('Exclusions and excerpt limits affect future capture.', true),
         line(policy.excerptBytes === 0 ? 'Captured text · Metadata only' : 'Captured text · Up to ' + policy.excerptBytes + ' bytes per excerpt'),
         button('edit-excerpt', 'Set excerpt limit', () => edit('excerptBytes')),
-        line(policy.automaticRequestsPerDay === 0 ? 'Automatic synthesis · Off' :
-          'Automatic synthesis · ' + policy.automaticRequestsPerDay + ' requests per day'),
-        line(automaticSynthesisAvailable ? 'The Claude Code Mod sends selected redacted evidence to Claude for synthesis.' :
-          'Automatic synthesis requires the Claude Code Mod capture profile.', true),
-        button('edit-synthesis', 'Set daily request limit', () => edit('automaticRequestsPerDay')),
+        line('Historian sends no model request. Decisions are recorded when you ask for a retrospective or decision map.', true),
       ])
     }
     if (view === 'Process Review') {
