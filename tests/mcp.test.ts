@@ -62,7 +62,7 @@ test('stdio writes scoped notes and retains amendments and linked images', () =>
   withStdio(async ({ project, foreign, client, binding, call }) => {
     const listed = await client.listTools()
     expect(listed.tools.map(tool => tool.name)).toEqual([
-      'record_process_review', 'record_note', 'save_image', 'search_history', 'get_history', 'generate_artifact',
+      'record_process_review', 'record_note', 'save_image', 'search_history', 'search_events', 'get_event', 'get_history', 'generate_artifact',
       'list_process_experiments', 'get_usage',
     ])
     expect(listed.tools.find(tool => tool.name === 'get_history')?.annotations?.readOnlyHint).toBe(true)
@@ -207,6 +207,28 @@ test('stdio paginates search and reopens frozen exports and cited episodes', () 
       .toEqual({ code: 'historian_reference_unavailable' })
     expect((await call('get_history', { id: episodeId }, binding('get_history', true))).structuredContent)
       .toEqual({ code: 'historian_context_unavailable' })
+  }))
+
+test('stdio searches the full record and reads one event, scoped to the project and redacted', () =>
+  withStdio(async ({ project, archive, call, binding }) => {
+    const sessionId = 'c0ffee00-0000-4000-8000-000000000001'
+    const store = join(project, '..', 'host-store')
+    mkdirSync(store)
+    const transcriptPath = join(store, sessionId + '.jsonl')
+    const line = (uuid: string, extra: object) => JSON.stringify({ uuid, timestamp: '2026-12-01T10:00:00Z', cwd: project, gitBranch: 'main', sessionId, ...extra })
+    writeFileSync(transcriptPath, [
+      line('u1', { type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: 'Deploy the worker.' } }),
+      line('a1', { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_deploy', name: 'Bash', input: { command: 'wrangler deploy --var TOKEN=ghp_abcdefghijklmnop' } }] } }),
+      line('u2', { type: 'user', toolUseResult: 'Error: Exit code 1', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_deploy', is_error: true, content: 'Error: Exit code 1' }] } }),
+    ].join('\n') + '\n')
+    archive.backfill(store, 'claude')
+    const found = (await call('search_events', { query: 'wrangler', outcome: 'error' })).structuredContent
+    expect(found).toMatchObject({ matches: [{ id: sessionId + ':toolu_deploy', kind: 'command', outcome: 'error', branch: 'main' }], next: null })
+    expect(JSON.stringify(found)).not.toContain('abcdefghijklmnop')
+    const event = (await call('get_event', { id: sessionId + ':toolu_deploy' })).structuredContent
+    expect(event).toMatchObject({ body: 'wrangler deploy --var TOKEN=[redacted]', output: 'Error: Exit code 1' })
+    expect((await call('get_event', { id: 'missing' })).isError).toBe(true)
+    expect((await call('search_events', { query: 'wrangler' }, binding('search_events', true))).isError).toBe(true)
   }))
 
 test('a local owner correction takes precedence over a later model amendment and stays in the portable history', () => {

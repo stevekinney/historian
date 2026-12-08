@@ -15,6 +15,8 @@ const toolNames = [
   'mcp__plugin_historian_historian__generate_artifact',
   /^mcp__plugin_historian_historian__record_process_review$/,
   /^mcp__plugin_historian_historian__list_process_experiments$/,
+  /^mcp__plugin_historian_historian__search_events$/,
+  /^mcp__plugin_historian_historian__get_event$/,
 ] as const
 const selectedTools = ['Bash', 'Write', 'Edit', 'NotebookEdit'] as const
 type RecordingRequest = { sourceId: string; text: string; projectRoot: string }

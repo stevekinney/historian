@@ -64,7 +64,7 @@ The audit compared the Readyset archive (4,625 records over four days) and the L
 | F05 | At least 67 commits and 144 pull request commands left nothing, and recorded Git rows had no commit ID. | A commit event carries the commit ID, message, and branch. A pull request event carries its number or URL. |
 | F06 | An edit recorded a path and no content. Edits outside the session root were dropped. | An edit event carries the change itself, wherever the file is. |
 | F07 | Branch and commit were read from the session root, so 116 edits in agent worktrees were stamped `main`. | R19. |
-| F08 | About 1,060 commands in one session ran in another repository with nothing to say so. | R19, and search can filter by repository. |
+| F08 | About 1,060 commands in one session ran in another repository with nothing to say so. | R19, and search can filter by repository. Met for directories that exist when first indexed. An imported session's removed worktree has no repository unless it sat inside one. |
 | F09 | Main-thread turn starts had actor `unknown`, and 368 of 442 were task notifications. | An event's actor distinguishes the person from a host notification, the model, and a subagent. |
 | F10 | 93 of 325 subagent briefs and 221 of 321 subagent reports were cut at 2,048 bytes. | The full text of every message is retrievable from the index. |
 | F11 | 744 of 766 replies were stored twice. | One event per transcript message. |

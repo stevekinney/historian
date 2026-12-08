@@ -1,9 +1,10 @@
 import { expect, test } from 'bun:test'
-import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openArchiveDatabase } from '../source/archive-storage'
-import { indexSessions, readEvents } from '../source/event-index'
+import { execFileSync } from 'node:child_process'
+import { getEvent, indexSessions, readEvents, searchEvents } from '../source/event-index'
 import { preserveSession } from '../source/preserve'
 import { resolveProject } from '../source/project-identity'
 
@@ -190,4 +191,166 @@ test('indexes a Codex session with as many turn completions as starts', () => {
   expect(JSON.parse(events[2]?.detail ?? '{}')).toMatchObject({ exitCode: 1, output: '2 fail' })
   expect(events[3]?.body).toContain('+new')
   expect(events.filter(event => event.kind === 'turn.start')).toHaveLength(events.filter(event => event.kind === 'turn.complete').length)
+})
+
+test('searches the full record by words and by what each event is, a page at a time', () => {
+  const { data, identity, request, transcriptPath } = fixture()
+  using database = openArchiveDatabase(data, identity.archiveId)
+  appendFileSync(transcriptPath, jsonl([use('h1', 'toolu_self', 'mcp__plugin_historian_historian__search_events', { query: 'booking tests' })]))
+  const many = Array.from({ length: 130 }, (_, index) => [
+    use('n' + index, 'toolu_many' + index, 'Bash', { command: `echo step-${index} API_KEY=sk-ant-abcdefghijklmnop` }),
+    result('r' + index, 'toolu_many' + index, { stdout: 'step-' + index, stderr: '', interrupted: false }),
+  ]).flat()
+  appendFileSync(transcriptPath, jsonl(many))
+  preserveSession(database, data, identity.archiveId, request)
+  indexSessions(database, data, identity.archiveId)
+  const search = (input: object) => searchEvents(database, input)
+  const ids = (input: object) => search(input).matches.map(match => match.id.slice(sessionId.length + 1))
+
+  // R20: words anywhere in the title or body, with punctuation treated as text.
+  expect(ids({ query: 'booking tests' })).toEqual(['toolu_test'])
+  expect(ids({ query: 'schema (v2)' })).toEqual(['toolu_quiet', 'toolu_quiet:commit:48cf72b'])
+  expect(ids({ query: 'nothing-like-this' })).toEqual([])
+  expect(ids({ tool: 'mcp__plugin_historian_historian__search_events' })).toEqual(['toolu_self'])
+
+  // R20: each filter narrows on its own column.
+  expect(ids({ outcome: 'error' })).toEqual(['toolu_test'])
+  expect(ids({ outcome: 'denied' })).toEqual(['toolu_denied'])
+  expect(ids({ kind: 'question' })).toEqual(['toolu_ask'])
+  expect(ids({ kind: 'prompt', actor: 'human' })).toEqual(['m1'])
+  expect(ids({ tool: 'Read' })).toEqual(['toolu_read'])
+  expect(ids({ agent: 'a1', kind: 'edit' })).toEqual(['toolu_sub_edit'])
+  expect(ids({ branch: 'rdy-12-booking', kind: 'commit' })).toEqual(['toolu_commit:commit:3c6c2a8'])
+  expect(ids({ directory: worktree, kind: 'command' })).toEqual(['toolu_commit'])
+  expect(ids({ directory: '/work', kind: 'question' })).toEqual(['toolu_ask'])
+  expect(ids({ session: 'another-session' })).toEqual([])
+  const edit = search({ kind: 'edit', agent: 'a1' }).matches[0]!
+  expect(ids({ from: edit.at, to: edit.at, kind: 'edit' })).toEqual(['toolu_sub_edit'])
+
+  // F13: every one of the 130 commands is reachable, in order, with no repeats.
+  const seen: string[] = []
+  let after: string | undefined
+  let pages = 0
+  do {
+    const page = search({ query: 'echo', kind: 'command', limit: 50, after })
+    seen.push(...page.matches.map(match => match.id))
+    after = page.next ?? undefined
+    pages++
+  } while (after)
+  expect(pages).toBe(3)
+  expect(seen).toHaveLength(130)
+  expect(new Set(seen).size).toBe(130)
+  expect(seen[0]).toBe(sessionId + ':toolu_many0')
+  expect(search({ kind: 'command', order: 'newest', limit: 1 }).matches[0]?.id).toBe(sessionId + ':toolu_many129')
+
+  // R05: the archive keeps the secret verbatim, and nothing that leaves it carries the secret.
+  const stored = readEvents(database).find(event => event.id === sessionId + ':toolu_many0')
+  expect(stored?.body).toContain('sk-ant-abcdefghijklmnop')
+  expect(JSON.stringify(search({ query: 'step-0' }))).not.toContain('abcdefghijklmnop')
+  const whole = getEvent(database, { id: sessionId + ':toolu_many0' })
+  expect(whole).toMatchObject({ kind: 'command', outcome: 'success', output: 'step-0', body: 'echo step-0 API_KEY=[redacted]', next: null })
+  expect(JSON.stringify(getEvent(database, { id: sessionId + ':toolu_many0', offset: 20, maximumBytes: 256 }))).not.toContain('abcdefghijklmnop')
+  expect(JSON.stringify(getEvent(database, { id: sessionId + ':toolu_edit' }, ['src/booking.ts']))).not.toContain('booking.ts')
+
+  // R20: one event in full, a window at a time, with what it produced and where it came from.
+  const brief = getEvent(database, { id: sessionId + ':toolu_agent', maximumBytes: 1024 })
+  expect(brief).toMatchObject({ childAgent: 'a1', next: 1024, source: { file: 'transcript.jsonl', id: 'toolu_agent' } })
+  const rest = getEvent(database, { id: sessionId + ':toolu_agent', offset: 1024, maximumBytes: 32_768 })
+  expect((brief?.body.length ?? 0) + (rest?.body.length ?? 0)).toBe(brief?.bodyBytes ?? -1)
+  expect(rest?.next).toBeNull()
+  expect(getEvent(database, { id: sessionId + ':toolu_commit' })?.produced).toMatchObject([{ kind: 'commit', commit: '3c6c2a8' }])
+  expect(getEvent(database, { id: sessionId + ':toolu_ask' })?.answers).toContain('SQLite')
+  expect(getEvent(database, { id: 'missing' })).toBeNull()
+
+  // A rebuild leaves search with exactly the same rows.
+  const before = search({ query: 'echo', limit: 500 }).matches.length
+  indexSessions(database, data, identity.archiveId, { rebuild: true })
+  expect(search({ query: 'echo', limit: 500 }).matches).toHaveLength(before)
+})
+
+test('names the repository an event ran in, across linked worktrees, and remembers it after the worktree is gone', () => {
+  const projectRoot = realpathSync(mkdtempSync(join(tmpdir(), 'historian-repository-')))
+  const data = join(projectRoot, 'archive')
+  const repository = join(projectRoot, 'other-repository')
+  const linked = join(projectRoot, 'linked-worktree')
+  const plain = join(projectRoot, 'plain')
+  mkdirSync(repository)
+  mkdirSync(plain)
+  const git = (...argv: string[]) => execFileSync('git', ['-C', repository, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...argv], { stdio: 'pipe' })
+  git('init', '-q')
+  git('commit', '-q', '--allow-empty', '-m', 'Start')
+  git('worktree', 'add', '-q', linked)
+  const transcriptPath = join(projectRoot, sessionId + '.jsonl')
+  writeFileSync(transcriptPath, jsonl([
+    use('w1', 'toolu_main', 'Bash', { command: 'ls' }, repository),
+    use('w2', 'toolu_linked', 'Bash', { command: 'ls' }, linked),
+    use('w3', 'toolu_plain', 'Bash', { command: 'ls' }, plain),
+    use('w4', 'toolu_gone', 'Bash', { command: 'ls' }, join(projectRoot, 'gone')),
+  ]))
+  const identity = resolveProject(projectRoot, data)
+  using database = openArchiveDatabase(data, identity.archiveId)
+  preserveSession(database, data, identity.archiveId, { sessionId, host: 'claude', transcriptPath })
+  indexSessions(database, data, identity.archiveId)
+  const where = () => Object.fromEntries(searchEvents(database, { kind: 'command' }).matches.map(match => [match.id.split(':').at(-1), match.repository]))
+  expect(where()).toEqual({ toolu_main: repository, toolu_linked: repository, toolu_plain: null, toolu_gone: null })
+  expect(searchEvents(database, { repository }).matches).toHaveLength(2)
+
+  git('worktree', 'remove', '--force', linked)
+  indexSessions(database, data, identity.archiveId, { rebuild: true })
+  expect(where()).toMatchObject({ toolu_linked: repository })
+})
+
+test('indexes a forked session\'s inherited history once, under the session it came from', () => {
+  const { data, host, identity, request, transcriptPath } = fixture()
+  const fork = '1a2b3c4d-0000-4000-8000-00000000f02c'
+  const orphan = '1a2b3c4d-0000-4000-8000-0000000002fa'
+  const inherited = readFileSync(transcriptPath, 'utf8')
+  const own = (uuid: string, id: string, session: string) => jsonl([
+    { ...use(uuid, id, 'Bash', { command: 'echo forked' }), sessionId: session },
+    { ...result(uuid + 'r', id, { stdout: 'forked', stderr: '', interrupted: false }), sessionId: session },
+  ])
+  // The parent stopped while one call was still running. Its result arrived only in the fork.
+  appendFileSync(transcriptPath, jsonl([use('p1', 'toolu_unfinished', 'Bash', { command: 'git commit -q -m "Late commit" && git log --oneline -1' })]))
+  const late = jsonl([{ ...result('f0', 'toolu_unfinished', { stdout: 'abc1234 Late commit', stderr: '', interrupted: false }), sessionId: fork }])
+  writeFileSync(join(host, fork + '.jsonl'), readFileSync(transcriptPath, 'utf8') + late + own('f1', 'toolu_fork', fork))
+  // This one's parent was never preserved, so its inherited lines are the only copy and must be kept.
+  writeFileSync(join(host, orphan + '.jsonl'), jsonl([{ ...use('o1', 'toolu_lost_parent', 'Bash', { command: 'echo parent' }), sessionId: 'not-preserved' }]) + own('o2', 'toolu_orphan', orphan))
+  using database = openArchiveDatabase(data, identity.archiveId)
+  for (const session of [fork, orphan, sessionId]) {
+    preserveSession(database, data, identity.archiveId, { ...request, sessionId: session, transcriptPath: join(host, session + '.jsonl') })
+  }
+  indexSessions(database, data, identity.archiveId)
+  const events = readEvents(database)
+  expect(events.filter(event => event.session_id === sessionId)).toHaveLength(22)
+  expect(events.find(event => event.id === sessionId + ':toolu_unfinished')).toMatchObject({ outcome: 'success' })
+  expect(events.filter(event => event.session_id === fork).map(event => [event.kind, event.source_id, event.commit_id, event.parent_id]))
+    .toEqual([['commit', 'toolu_unfinished', 'abc1234', sessionId + ':toolu_unfinished'], ['command', 'toolu_fork', null, null]])
+  expect(events.filter(event => event.session_id === orphan).map(event => event.source_id)).toEqual(['toolu_lost_parent', 'toolu_orphan'])
+  expect(new Set(events.map(event => event.source_id + event.kind)).size).toBe(events.length)
+  expect(events.filter(event => event.outcome === 'pending').map(event => event.source_id)).toEqual(['toolu_lost_parent'])
+  expect(events.find(event => event.source_id === 'toolu_fork')).toMatchObject({ outcome: 'success' })
+})
+
+test('drops an index built by an earlier layout and reads it again from the preserved files', () => {
+  const { data, identity, request } = fixture()
+  {
+    using database = openArchiveDatabase(data, identity.archiveId)
+    preserveSession(database, data, identity.archiveId, request)
+    indexSessions(database, data, identity.archiveId)
+    // The layout the event index had before search: no repository column and no full-text table.
+    database.exec(`
+      DROP TABLE events; DROP TABLE events_text;
+      CREATE TABLE events (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, source_file TEXT NOT NULL, source_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL, occurred_at INTEGER NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL,
+        agent_id TEXT, tool TEXT, outcome TEXT, directory TEXT, branch TEXT, commit_id TEXT, parent_id TEXT,
+        title TEXT NOT NULL, body TEXT NOT NULL, detail TEXT
+      );
+      INSERT INTO events VALUES ('old', 'old', 'transcript.jsonl', 'old', 1, 1, 'prompt', 'human', NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'old', 'old', NULL);
+    `)
+  }
+  using database = openArchiveDatabase(data, identity.archiveId)
+  expect(readEvents(database)).toHaveLength(0)
+  expect(indexSessions(database, data, identity.archiveId).events).toBe(21)
+  expect(searchEvents(database, { query: 'booking tests' }).matches).toHaveLength(1)
 })

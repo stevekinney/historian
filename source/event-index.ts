@@ -1,4 +1,9 @@
-import { isAbsolute, join, normalize } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, normalize } from 'node:path'
+import { z } from 'zod'
+import { projectExcerpt, projectRedaction } from './capture-record.ts'
 import type { Database } from './archive-storage.ts'
 import { initializePreservation, preservedFile } from './preserve.ts'
 
@@ -9,30 +14,54 @@ export type IndexedEvent = {
   id: string; session_id: string; source_file: string; source_id: string; sequence: number; occurred_at: number
   kind: string; actor: string; agent_id: string | null; tool: string | null; outcome: string | null
   directory: string | null; branch: string | null; commit_id: string | null; parent_id: string | null
-  title: string; body: string; detail: string | null
+  title: string; body: string; detail: string | null; repository: string | null
 }
-type Draft = Omit<IndexedEvent, 'session_id' | 'source_file' | 'sequence' | 'agent_id' | 'id'> & { key: string }
+type Draft = Omit<IndexedEvent, 'session_id' | 'source_file' | 'sequence' | 'agent_id' | 'id' | 'repository'> & { key: string }
 type Update = { key: string; outcome: string; output: string; extra?: Record<string, unknown>; body?: string }
 type Json = Record<string, unknown>
 
+const ready = new WeakSet<Database>()
+
 /** Installs the derived index. Every row can be rebuilt from the preserved transcripts. */
 export function initializeEventIndex(database: Database) {
+  if (ready.has(database)) return
+  // The index is derived, so one built by an earlier layout is dropped and read again from the preserved files.
+  const columns = database.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('events')`).all().map(column => column.name)
+  const searchable = database.query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE name = 'events_text'`).get()
+  if (columns.length && (!columns.includes('repository') || !searchable)) {
+    database.exec('DROP TABLE IF EXISTS events_text; DROP TABLE IF EXISTS events; DROP TABLE IF EXISTS indexed_files;')
+  }
   initializePreservation(database)
   database.exec(`
     CREATE TABLE IF NOT EXISTS events (
       id TEXT PRIMARY KEY, session_id TEXT NOT NULL, source_file TEXT NOT NULL, source_id TEXT NOT NULL,
       sequence INTEGER NOT NULL, occurred_at INTEGER NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL,
       agent_id TEXT, tool TEXT, outcome TEXT, directory TEXT, branch TEXT, commit_id TEXT, parent_id TEXT,
-      title TEXT NOT NULL, body TEXT NOT NULL, detail TEXT
+      title TEXT NOT NULL, body TEXT NOT NULL, detail TEXT, repository TEXT
     );
     CREATE INDEX IF NOT EXISTS events_time ON events (occurred_at, session_id, sequence);
     CREATE INDEX IF NOT EXISTS events_session ON events (session_id, source_file, sequence);
     CREATE INDEX IF NOT EXISTS events_kind ON events (kind, outcome);
+    CREATE INDEX IF NOT EXISTS events_source ON events (source_id);
+    CREATE VIRTUAL TABLE IF NOT EXISTS events_text USING fts5(title, body, content='events', content_rowid='rowid', tokenize='unicode61');
+    CREATE TRIGGER IF NOT EXISTS events_text_insert AFTER INSERT ON events BEGIN
+      INSERT INTO events_text (rowid, title, body) VALUES (new.rowid, new.title, new.body);
+    END;
+    CREATE TRIGGER IF NOT EXISTS events_text_delete AFTER DELETE ON events BEGIN
+      INSERT INTO events_text (events_text, rowid, title, body) VALUES ('delete', old.rowid, old.title, old.body);
+    END;
+    CREATE TRIGGER IF NOT EXISTS events_text_update AFTER UPDATE OF title, body ON events BEGIN
+      INSERT INTO events_text (events_text, rowid, title, body) VALUES ('delete', old.rowid, old.title, old.body);
+      INSERT INTO events_text (rowid, title, body) VALUES (new.rowid, new.title, new.body);
+    END;
+    -- Which repository a directory belonged to when it was first indexed. Kept across rebuilds, because a worktree may be gone later.
+    CREATE TABLE IF NOT EXISTS event_directories (directory TEXT PRIMARY KEY, repository TEXT);
     CREATE TABLE IF NOT EXISTS indexed_files (
       session_id TEXT NOT NULL, relative_path TEXT NOT NULL, indexed_bytes INTEGER NOT NULL, lines INTEGER NOT NULL,
       PRIMARY KEY (session_id, relative_path)
     );
   `)
+  ready.add(database)
 }
 
 const text = (value: unknown) => typeof value === 'string' ? value : ''
@@ -258,13 +287,21 @@ export function indexSessions(database: Database, dataDirectory: string, archive
     ORDER BY preserved.session_id, preserved.relative_path
   `).all()
   const summary = { files: 0, events: 0 }
-  const insert = database.prepare(`INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`)
+  const insert = database.prepare(`INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) ON CONFLICT (id) DO NOTHING`)
   const complete = database.prepare(`
     UPDATE events SET outcome = ?, body = coalesce(?, body),
       detail = json_patch(coalesce(detail, '{}'), ?)
     WHERE id = ?`)
+  const callOf = database.query<{ id: string }, [string]>(`SELECT id FROM events WHERE source_id = ? AND kind != 'commit' LIMIT 1`)
   const commandOf = database.query<{ kind: string; body: string; directory: string | null; branch: string | null; occurred_at: number }, [string]>(
     'SELECT kind, body, directory, branch, occurred_at FROM events WHERE id = ?')
+  const holds = database.query<{ held: number }, [string, string]>(
+    `SELECT count(*) AS held FROM preserved_files WHERE session_id IN (?, ?) AND relative_path = 'transcript.jsonl'`)
+  const known = new Map<string, boolean>()
+  const held = (session: string) => {
+    if (!known.has(session)) known.set(session, (holds.get(session, 'claude:' + session)?.held ?? 0) > 0)
+    return known.get(session) ?? false
+  }
   for (const file of files) {
     const bytes = preservedFile(database, dataDirectory, archiveId, file.session_id, file.relative_path)
     if (!bytes) continue
@@ -291,6 +328,10 @@ export function indexSessions(database: Database, dataDirectory: string, archive
         } catch {
           continue
         }
+        // A forked or resumed session's file begins with a copy of its parent's lines, each still naming the parent.
+        // Those events belong to the parent, so they are indexed once, from the parent's own file when the archive holds it.
+        const owner = file.host === 'claude' ? text(line.sessionId) : ''
+        if (owner && owner !== file.session_id.replace(/^claude:/, '') && held(owner)) continue
         const parsed = file.host === 'codex' ? codexLine(line, state) : claudeLine(line, agent !== null)
         if (file.host === 'codex' && sequence <= seen) continue
         for (const draft of parsed.drafts) {
@@ -302,9 +343,15 @@ export function indexSessions(database: Database, dataDirectory: string, archive
         }
         for (const update of parsed.updates) {
           const output = update.output.length > outputLimit ? update.output.slice(0, outputLimit) : update.output
-          const id = file.session_id + ':' + update.key
-          complete.run(update.outcome, update.body ?? null,
-            JSON.stringify({ ...update.extra, output, outputLength: update.output.length }), id)
+          const patch = JSON.stringify({ ...update.extra, output, outputLength: update.output.length })
+          let id = file.session_id + ':' + update.key
+          if (!complete.run(update.outcome, update.body ?? null, patch, id).changes) {
+            // A fork can receive the result of a call its parent made, and that call's event belongs to the parent.
+            const inherited = callOf.get(update.key)?.id
+            if (!inherited) continue
+            id = inherited
+            complete.run(update.outcome, update.body ?? null, patch, id)
+          }
           if (update.outcome !== 'success' || parsed.drafts.some(draft => draft.kind === 'commit' && draft.parent_id === update.key)) continue
           // A quiet commit prints nothing, so its subject comes from the command and its ID from any log line that repeats it.
           const command = commandOf.get(id)
@@ -323,6 +370,7 @@ export function indexSessions(database: Database, dataDirectory: string, archive
     })
     summary.files++
   }
+  if (summary.events || options.rebuild) resolveRepositories(database)
   return summary
 }
 
@@ -340,4 +388,130 @@ export function eventIndexStatus(database: Database) {
       (SELECT count(*) FROM events WHERE outcome = 'error') AS failures,
       (SELECT count(*) FROM indexed_files) AS files
   `).get() ?? { events: 0, failures: 0, files: 0 }
+}
+
+/** Names the repository of each directory events ran in, asking Git once per directory that still exists. */
+function resolveRepositories(database: Database, limit = 400) {
+  const unresolved = database.query<{ directory: string }, [number]>(`
+    SELECT DISTINCT directory FROM events
+    WHERE directory IS NOT NULL AND directory NOT IN (SELECT directory FROM event_directories) LIMIT ?
+  `).all(limit)
+  // Ask Git before opening the write, so a slow repository never holds the archive's lock.
+  const resolved = unresolved.map(({ directory }) => {
+    let path = directory.startsWith('~') ? join(homedir(), directory.slice(1)) : directory
+    // A removed worktree often sat inside its repository, so ask from the nearest folder that still exists.
+    while (isAbsolute(path) && path !== dirname(path) && !existsSync(path)) path = dirname(path)
+    if (!isAbsolute(path) || !existsSync(path)) return { directory, repository: null }
+    const git = spawnSync('git', ['--no-optional-locks', '-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      encoding: 'utf8', timeout: 2000, env: { ...process.env, LC_ALL: 'C' },
+    })
+    const common = git.status === 0 ? git.stdout.trim() : ''
+    // Linked worktrees share one common directory, so they resolve to the repository they belong to.
+    return { directory, repository: common ? common.endsWith('/.git') ? dirname(common) : common : null }
+  })
+  const save = database.prepare('INSERT OR IGNORE INTO event_directories VALUES (?, ?)')
+  database.transaction(() => {
+    for (const { directory, repository } of resolved) save.run(directory, repository)
+    database.exec(`UPDATE events SET repository = (SELECT repository FROM event_directories WHERE event_directories.directory = events.directory)
+      WHERE directory IS NOT NULL AND repository IS NULL`)
+  })
+}
+
+const label = z.string().min(1).max(128)
+export const eventFilters = z.object({
+  query: z.string().trim().min(1).max(256).optional(),
+  kind: label.optional(), actor: label.optional(), tool: label.optional(), outcome: label.optional(),
+  repository: z.string().min(1).max(4096).optional(), directory: z.string().min(1).max(4096).optional(),
+  branch: z.string().min(1).max(256).optional(), agent: label.optional(), session: z.string().min(1).max(256).optional(),
+  from: z.number().int().nonnegative().optional(), to: z.number().int().nonnegative().optional(),
+  order: z.enum(['oldest', 'newest']).default('oldest'),
+  limit: z.number().int().min(1).max(500).default(50),
+  after: z.string().regex(/^\d{1,16}:\d{1,16}$/).optional(),
+})
+export const eventSelection = z.object({
+  id: z.string().min(1).max(512),
+  offset: z.number().int().nonnegative().default(0),
+  maximumBytes: z.number().int().min(256).max(32_768).default(8192),
+})
+
+/** Quotes each word so punctuation in a query is matched as text, never read as search syntax. */
+function matchExpression(query: string) {
+  return query.split(/\s+/).filter(Boolean).map(word => '"' + word.replaceAll('"', '""') + '"').join(' ')
+}
+
+type EventRow = IndexedEvent & { rowid: number }
+
+function summarize(row: EventRow, excludedPaths: readonly string[]) {
+  return {
+    id: row.id, at: row.occurred_at, session: row.session_id, agent: row.agent_id, kind: row.kind, actor: row.actor,
+    tool: row.tool, outcome: row.outcome, directory: row.directory, repository: row.repository, branch: row.branch,
+    commit: row.commit_id, parent: row.parent_id, title: projectExcerpt(row.title, excludedPaths, 320),
+  }
+}
+
+/**
+ * Finds events by what they are. Text leaves the archive only after redaction and path exclusions.
+ * Historian's own tool calls are left out unless asked for by tool, so a search never matches an earlier search.
+ */
+export function searchEvents(database: Database, input: unknown, excludedPaths: readonly string[] = []) {
+  initializeEventIndex(database)
+  const filters = eventFilters.parse(input)
+  const newest = filters.order === 'newest'
+  const [afterTime, afterRow] = (filters.after ?? '').split(':').map(Number)
+  const rows = database.query<EventRow, Record<string, string | number | null>>(`
+    SELECT events.rowid AS rowid, events.* FROM events
+    WHERE ($query IS NULL OR events.rowid IN (SELECT rowid FROM events_text WHERE events_text MATCH $query))
+      AND ($kind IS NULL OR kind = $kind) AND ($actor IS NULL OR actor = $actor)
+      AND ($tool IS NULL OR tool = $tool) AND ($outcome IS NULL OR outcome = $outcome)
+      AND ($tool IS NOT NULL OR tool IS NULL OR tool NOT LIKE 'mcp!_!_plugin!_historian!_%' ESCAPE '!')
+      AND ($repository IS NULL OR repository = $repository)
+      AND ($directory IS NULL OR directory = $directory OR directory LIKE $directoryPrefix ESCAPE '!')
+      AND ($branch IS NULL OR branch = $branch) AND ($agent IS NULL OR agent_id = $agent)
+      AND ($session IS NULL OR session_id = $session)
+      AND ($from IS NULL OR occurred_at >= $from) AND ($to IS NULL OR occurred_at <= $to)
+      AND ($afterTime IS NULL OR ${newest ? '(occurred_at, events.rowid) < ($afterTime, $afterRow)' : '(occurred_at, events.rowid) > ($afterTime, $afterRow)'})
+    ORDER BY occurred_at ${newest ? 'DESC' : 'ASC'}, events.rowid ${newest ? 'DESC' : 'ASC'}
+    LIMIT $limit
+  `).all({
+    $query: filters.query ? matchExpression(filters.query) : null,
+    $kind: filters.kind ?? null, $actor: filters.actor ?? null, $tool: filters.tool ?? null, $outcome: filters.outcome ?? null,
+    $repository: filters.repository ?? null, $directory: filters.directory ?? null,
+    $directoryPrefix: filters.directory ? filters.directory.replace(/[!%_]/g, '!$&').replace(/\/+$/, '') + '/%' : null,
+    $branch: filters.branch ?? null, $agent: filters.agent ?? null, $session: filters.session ?? null,
+    $from: filters.from ?? null, $to: filters.to ?? null,
+    $afterTime: filters.after ? afterTime ?? null : null, $afterRow: filters.after ? afterRow ?? null : null,
+    $limit: filters.limit + 1,
+  })
+  const page = rows.slice(0, filters.limit)
+  const last = page.at(-1)
+  return {
+    matches: page.map(row => ({ ...summarize(row, excludedPaths), excerpt: projectExcerpt(row.body, excludedPaths, 320) })),
+    next: rows.length > filters.limit && last ? `${last.occurred_at}:${last.rowid}` : null,
+  }
+}
+
+/** Reads one event in full, a bounded window at a time, with the events it produced. */
+export function getEvent(database: Database, input: unknown, excludedPaths: readonly string[] = []) {
+  initializeEventIndex(database)
+  const selection = eventSelection.parse(input)
+  const row = database.query<EventRow, [string]>('SELECT rowid AS rowid, * FROM events WHERE id = ?').get(selection.id)
+  if (!row) return null
+  const detail = row.detail ? record(JSON.parse(row.detail)) : {}
+  const output = text(detail.output)
+  const children = database.query<EventRow, [string]>('SELECT rowid AS rowid, * FROM events WHERE parent_id = ? ORDER BY occurred_at, rowid').all(row.id)
+  // Redact the whole body before cutting a window, so a window can never start in the middle of a secret.
+  const body = projectRedaction(row.body, excludedPaths)
+  const window = Buffer.from(body).subarray(selection.offset, selection.offset + selection.maximumBytes)
+  return {
+    ...summarize(row, excludedPaths),
+    body: new TextDecoder('utf-8', { ignoreBOM: true }).decode(window).replace(/^\uFFFD+|\uFFFD+$/g, ''),
+    bodyBytes: Buffer.byteLength(body),
+    next: selection.offset + window.length < Buffer.byteLength(body) ? selection.offset + window.length : null,
+    ...(output ? { output: projectExcerpt(output, excludedPaths, selection.maximumBytes), outputLength: detail.outputLength ?? output.length } : {}),
+    ...(detail.answers ? { answers: projectExcerpt(JSON.stringify(detail.answers), excludedPaths, 32_768) } : {}),
+    ...(typeof detail.childAgentId === 'string' ? { childAgent: detail.childAgentId } : {}),
+    ...(typeof detail.exitCode === 'number' ? { exitCode: detail.exitCode } : {}),
+    source: { file: row.source_file, id: row.source_id, line: row.sequence },
+    produced: children.map(child => summarize(child, excludedPaths)),
+  }
 }
