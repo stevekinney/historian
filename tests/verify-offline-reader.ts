@@ -6,7 +6,8 @@ import { exportFixture } from './export-fixture'
 
 const fixture = exportFixture()
 try {
-  const result = z.object({ path: z.string() }).parse(fixture.export({ kind: 'decision-map', includeImages: true }))
+  // A limit includes records of every kind, so the session that nothing cites gets a lane of its own to render.
+  const result = z.object({ path: z.string() }).parse(fixture.export({ kind: 'decision-map', includeImages: true, limit: 20 }))
   const executable = process.env.HISTORIAN_CHROMIUM ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
   const child = Bun.spawn(['node', '--input-type=module', '-e', `
     import assert from 'node:assert/strict'

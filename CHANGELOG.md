@@ -1,6 +1,6 @@
 # Historian release notes
 
-## Unreleased
+## 0.2.0
 
 - Preserve each recorded session's complete host transcript in the project archive, including subagent transcripts, stored tool results, and workflow files. The copy is verbatim and compressed. Pause stops it and purge removes it.
 - Import earlier sessions with `manage backfill <transcript-directory>`. For Codex, name its session folders and add `codex`: Historian keeps only the sessions that ran in this project, reads compressed files, and uses the session IDs the hooks record.
