@@ -32,9 +32,12 @@ async function preserveFromHook(host: 'classic' | 'codex', input: unknown, dataD
     agentTranscriptPaths: hook.agent_transcript_path ? [hook.agent_transcript_path] : undefined,
   })
   if (!request.success) return
-  preserveSession(database, dataDirectory, identity.archiveId, request.data, {
+  const preserved = preserveSession(database, dataDirectory, identity.archiveId, request.data, {
     catchUp: hook.hook_event_name === 'SessionStart', budgetBytes: 67_108_864,
   })
+  if (preserved.paused) return
+  const { indexSessions } = await import('./event-index.ts')
+  indexSessions(database, dataDirectory, identity.archiveId)
 }
 
 const usageContext = z.object({ cwd: z.string(), session_id: z.string(), turn_id: z.string() })

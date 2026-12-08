@@ -31,9 +31,11 @@ if (process.argv[2] === 'runtime') {
     }).parse(await readEnvelope(65_536))
     const identity = resolveProject(input.projectRoot, dataDirectory)
     using database = openArchiveDatabase(dataDirectory, identity.archiveId)
-    console.log(JSON.stringify(preserveSession(database, dataDirectory, identity.archiveId, input, {
+    const preserved = preserveSession(database, dataDirectory, identity.archiveId, input, {
       catchUp: input.catchUp, budgetBytes: input.budgetBytes,
-    })))
+    })
+    const { indexSessions } = await import('./event-index.ts')
+    console.log(JSON.stringify({ ...preserved, indexed: preserved.paused ? undefined : indexSessions(database, dataDirectory, identity.archiveId) }))
   } catch {
     console.error('historian_preserve_failed')
     process.exitCode = 1
@@ -100,8 +102,8 @@ if (process.argv[2] === 'runtime') {
     console.log(JSON.stringify(hookConfiguration(confirmation), null, 2))
     process.exit(0)
   }
-  if (command !== 'status' && command !== 'history' && command !== 'decisions' && command !== 'pause' && command !== 'resume' && command !== 'purge' && command !== 'configure' && command !== 'correct' && command !== 'authorize-synthesis' && command !== 'backfill') {
-    throw new Error('Expected hooks, status, history, decisions, pause, resume, configure <json>, correct <record-id>, authorize-synthesis <requests>, backfill <transcript-directory> [codex], or purge <archive-id>')
+  if (command !== 'status' && command !== 'history' && command !== 'decisions' && command !== 'pause' && command !== 'resume' && command !== 'purge' && command !== 'configure' && command !== 'correct' && command !== 'authorize-synthesis' && command !== 'backfill' && command !== 'index') {
+    throw new Error('Expected hooks, status, history, decisions, pause, resume, configure <json>, correct <record-id>, authorize-synthesis <requests>, backfill <transcript-directory> [codex], index [rebuild], or purge <archive-id>')
   }
   const archive = openArchive(dataDirectory, resolveProject(process.cwd(), dataDirectory))
   try {
@@ -109,7 +111,9 @@ if (process.argv[2] === 'runtime') {
     if (command === 'purge') archive.purge(confirmation)
     if (command === 'configure') archive.configure(JSON.parse(confirmation ?? '{}'))
     if (command === 'authorize-synthesis') archive.authorizeSynthesis(confirmDecimalRequests(confirmation))
-    if (command === 'backfill') {
+    if (command === 'index') {
+      console.log(JSON.stringify(archive.index(confirmation === 'rebuild'), null, 2))
+    } else if (command === 'backfill') {
       console.log(JSON.stringify(archive.backfill(confirmation, process.argv[5] === 'codex' ? 'codex' : 'claude'), null, 2))
     } else if (command === 'correct') {
       const target = recordReference.safeParse(confirmation)
