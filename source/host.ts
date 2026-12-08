@@ -85,8 +85,8 @@ if (process.argv[2] === 'runtime') {
     console.log(JSON.stringify(hookConfiguration(confirmation), null, 2))
     process.exit(0)
   }
-  if (command !== 'status' && command !== 'history' && command !== 'decisions' && command !== 'pause' && command !== 'resume' && command !== 'purge' && command !== 'configure' && command !== 'correct' && command !== 'backfill' && command !== 'index') {
-    throw new Error('Expected hooks, status, history, decisions, pause, resume, configure <json>, correct <record-id>, backfill <transcript-directory> [codex], index [rebuild], or purge <archive-id>')
+  if (command !== 'status' && command !== 'history' && command !== 'decisions' && command !== 'pause' && command !== 'resume' && command !== 'purge' && command !== 'configure' && command !== 'correct' && command !== 'backfill' && command !== 'index' && command !== 'sessions') {
+    throw new Error('Expected hooks, status, sessions, history [all], decisions, pause, resume, configure <json>, correct <record-id>, backfill <transcript-directory> [codex], index [rebuild], or purge <archive-id>')
   }
   const archive = openArchive(dataDirectory, resolveProject(process.cwd(), dataDirectory))
   try {
@@ -105,7 +105,12 @@ if (process.argv[2] === 'runtime') {
       const { text, ...metadata } = entry.data
       const binding = archive.bind({ projectRoot: process.cwd(), sessionId: 'local-owner', toolUseId: randomUUID(), operation: 'record_note' })
       console.log(JSON.stringify(archive.record('record_note', binding, text, { actor: 'user', metadata: { ...metadata, kind: 'correction', amends: target.data } })))
-    } else console.log(JSON.stringify(command === 'history' ? archive.history() : command === 'decisions' ? archive.decisions() : archive.status(), null, 2))
+    } else {
+      const output = command === 'history' ? confirmation === 'all' ? archive.historyAcross() : archive.history()
+        : command === 'decisions' ? archive.decisions() : command === 'sessions' ? archive.sessions()
+          : { ...archive.status(), ...archive.reconciliation() }
+      console.log(JSON.stringify(output, null, 2))
+    }
   } finally {
     archive.close()
   }
