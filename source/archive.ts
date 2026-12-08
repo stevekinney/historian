@@ -13,7 +13,7 @@ import { projectImage } from './project-image.ts'
 import { capturedReceiptSchema, captureSettings, projectExcerpt, type CaptureSettingsAction, type IncomingEvidence } from './capture-record.ts'
 import { archiveFilename, openArchiveDatabase, readCaptureSettings, writeCapture } from './archive-storage.ts'
 import { backfillSessions, initializePreservation, preservationStatus, purgePreservation } from './preserve.ts'
-import { coverageSummary, relatedArchives, relatedRecords, sessionCoverage } from './coverage.ts'
+import { coverageSummary, projectDirectories, relatedArchives, relatedRecords, sessionCoverage } from './coverage.ts'
 import { eventIndexStatus, getEvent, indexSessions, initializeEventIndex, searchEvents } from './event-index.ts'
 import { cleanReview, experimentHistoryInput, initializeProcessReviews, listProcessExperiments, processLedger, type ProcessAction, type ProcessReviewInput } from './process-review.ts'
 
@@ -391,9 +391,10 @@ export function openArchive(dataDirectory: string, identity: ProjectIdentity) {
       })
     },
     /** Preserves the sessions in a host transcript folder the owner names. */
-    backfill(directory: string | undefined, host: 'claude' | 'codex' = 'claude') {
-      if (!directory) throw new ArchiveError('historian_transcript_directory_required')
-      const preserved = backfillSessions(database, dataDirectory, identity.archiveId, realpathSync(directory), host)
+    backfill(directory: string | string[] | undefined, host: 'claude' | 'codex' = 'claude') {
+      const directories = [directory ?? []].flat()
+      if (!directories.length) throw new ArchiveError('historian_transcript_directory_required')
+      const preserved = backfillSessions(database, dataDirectory, identity.archiveId, directories.map(folder => realpathSync(folder)), host, projectDirectories(database, identity))
       return { ...preserved, indexed: indexSessions(database, dataDirectory, identity.archiveId) }
     },
     /** Reads preserved transcripts into the event index, from the start when asked to rebuild. */

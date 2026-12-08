@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto'
 import {
-  appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync,
+  appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync,
   rmSync, statSync, truncateSync, unlinkSync, writeFileSync,
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
+import * as zlib from 'node:zlib'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import { z } from 'zod'
 import { archiveFilename, type Database } from './archive-storage.ts'
@@ -246,24 +248,134 @@ function preserveOne(
   return result
 }
 
-/** Preserves every session whose main transcript sits directly in a host transcript folder the owner names. */
-export function backfillSessions(database: Database, dataDirectory: string, archiveId: string, directory: string, host: 'claude' | 'codex' = 'claude') {
-  if (!isAbsolute(directory)) throw new Error('historian_invalid_transcript_directory')
-  const summary = { sessions: 0, files: 0, bytes: 0, paused: false }
-  for (const entry of readdirSync(directory, { withFileTypes: true }).sort((left, right) => left.name < right.name ? -1 : 1)) {
-    if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue
-    const request = preserveRequest.safeParse({
-      sessionId: (host === 'codex' ? 'codex:' : '') + entry.name.slice(0, -'.jsonl'.length), host,
-      transcriptPath: join(directory, entry.name),
-    })
-    if (!request.success) continue
-    const result = preserveSession(database, dataDirectory, archiveId, request.data)
-    if (result.paused) return { ...summary, paused: true }
-    summary.sessions++
-    summary.files += result.files
-    summary.bytes += result.bytes
+export type BackfillSummary = {
+  sessions: number; files: number; bytes: number; paused: boolean
+  /** Codex sessions left alone because they ran in another project. */
+  otherProjects: number
+  /** Files whose first line could not be read as a Codex session. */
+  unreadable: number
+}
+
+type CodexFile = { path: string; id: string; directory: string | null; parent: string | null }
+
+/** Reads who a Codex session file belongs to from its first line. A compressed file is read whole. */
+function codexFile(path: string): CodexFile | undefined {
+  try {
+    let line: Buffer
+    if (path.endsWith('.zst')) {
+      if (typeof zlib.zstdDecompressSync !== 'function') return undefined
+      line = zlib.zstdDecompressSync(readFileSync(path))
+    } else line = readRange(path, 0, Math.min(statSync(path).size, chunkBytes))
+    const end = line.indexOf(0x0a)
+    const meta = z.object({
+      type: z.literal('session_meta'),
+      payload: z.object({ id: z.string().min(1), cwd: z.string().optional(), source: z.unknown().optional() }),
+    }).parse(JSON.parse(line.subarray(0, end < 0 ? line.length : end).toString('utf8')))
+    const spawned = z.object({ subagent: z.object({ thread_spawn: z.object({ parent_thread_id: z.string().min(1) }) }) })
+      .safeParse(meta.payload.source)
+    return {
+      path, id: meta.payload.id, directory: meta.payload.cwd ?? null,
+      parent: spawned.success ? spawned.data.subagent.thread_spawn.parent_thread_id : null,
+    }
+  } catch {
+    return undefined
   }
-  return summary
+}
+
+/** Finds every Codex session file under a store that nests them by date. */
+function codexFiles(directory: string) {
+  const found: string[] = []
+  function walk(folder: string, depth: number) {
+    for (const entry of readdirSync(folder, { withFileTypes: true }).sort((left, right) => left.name < right.name ? -1 : 1)) {
+      if (entry.isDirectory() && depth < maximumDepth) walk(join(folder, entry.name), depth + 1)
+      else if (entry.isFile() && /^rollout-.+\.jsonl(?:\.zst)?$/.test(entry.name)) found.push(join(folder, entry.name))
+    }
+  }
+  walk(directory, 1)
+  return found
+}
+
+/**
+ * Preserves the sessions in a host transcript folder the owner names.
+ *
+ * A Claude Code folder belongs to one project and holds each session's main file directly. A Codex store holds every
+ * project's sessions, nested by date and mostly compressed, so each file is read for the directory it ran in and only
+ * those `belongs` accepts are kept. A session keeps the ID its hooks record under, so a backfilled transcript and the
+ * captures of the same session are one session.
+ */
+export function backfillSessions(
+  database: Database, dataDirectory: string, archiveId: string, directory: string | string[], host: 'claude' | 'codex' = 'claude',
+  belongs: (directory: string) => boolean = () => false,
+): BackfillSummary {
+  const directories = [directory].flat()
+  if (!directories.length || !directories.every(isAbsolute)) throw new Error('historian_invalid_transcript_directory')
+  const summary: BackfillSummary = { sessions: 0, files: 0, bytes: 0, paused: false, otherProjects: 0, unreadable: 0 }
+  const requests: unknown[] = []
+  let scratch: string | undefined
+  /** A compressed file is expanded beside nothing else, under a private folder removed when the backfill ends. */
+  const readable = (path: string) => {
+    if (!path.endsWith('.zst')) return path
+    scratch ??= mkdtempSync(join(tmpdir(), 'historian-backfill-'))
+    const expanded = join(scratch, basename(path).slice(0, -'.zst'.length))
+    writeFileSync(expanded, zlib.zstdDecompressSync(readFileSync(path)), { mode: 0o600 })
+    return expanded
+  }
+  try {
+    if (host === 'claude') {
+      initializePreservation(database)
+      const recorded = database.query<{ held: number }, [string]>(
+        'SELECT (SELECT count(*) FROM preserved_files WHERE session_id = ?1) + (SELECT count(*) FROM observations WHERE session_id = ?1) AS held')
+      for (const folder of directories) {
+        for (const entry of readdirSync(folder, { withFileTypes: true }).sort((left, right) => left.name < right.name ? -1 : 1)) {
+          if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue
+          const name = entry.name.slice(0, -'.jsonl'.length)
+          // The standalone hooks record a Claude Code session as `classic:<id>`.
+          const sessionId = recorded.get('classic:' + name)?.held ? 'classic:' + name : name
+          requests.push({ sessionId, host, transcriptPath: join(folder, entry.name) })
+        }
+      }
+    } else {
+      const files = directories.flatMap(codexFiles).map(path => codexFile(path) ?? (summary.unreadable++, undefined)).filter(file => file !== undefined)
+      const byId = new Map(files.map(file => [file.id, file]))
+      /**
+       * The session an agent's file is kept with: the one at the top of its chain of spawns. An agent whose
+       * spawning session is in none of the folders stands as a session of its own, so its work is still kept.
+       */
+      const origin = (file: CodexFile) => {
+        let current = file
+        for (let depth = 0; current.parent && depth < 16; depth++) {
+          const parent = byId.get(current.parent)
+          if (!parent) break
+          current = parent
+        }
+        return current
+      }
+      for (const main of files.filter(file => origin(file) === file)) {
+        if (!main.directory || !belongs(main.directory)) {
+          summary.otherProjects++
+          continue
+        }
+        // A spawned agent's file is kept with the session that spawned it, as the hooks keep it.
+        const agents = files.filter(file => file !== main && origin(file) === main).slice(0, 256)
+        requests.push(() => ({
+          sessionId: 'codex:' + main.id, host, transcriptPath: readable(main.path), agentTranscriptPaths: agents.map(agent => readable(agent.path)),
+        }))
+      }
+    }
+    for (const pending of requests) {
+      const request = preserveRequest.safeParse(typeof pending === 'function' ? pending() : pending)
+      if (!request.success) continue
+      const result = preserveSession(database, dataDirectory, archiveId, request.data)
+      if (result.paused) return { ...summary, paused: true }
+      summary.sessions++
+      summary.files += result.files
+      summary.bytes += result.bytes
+      if (scratch) for (const name of readdirSync(scratch)) rmSync(join(scratch, name), { force: true })
+    }
+    return summary
+  } finally {
+    if (scratch) rmSync(scratch, { recursive: true, force: true })
+  }
 }
 
 /** Returns the original bytes of one preserved file, or null when the archive holds none. */

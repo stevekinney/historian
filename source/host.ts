@@ -86,7 +86,7 @@ if (process.argv[2] === 'runtime') {
     process.exit(0)
   }
   if (command !== 'status' && command !== 'history' && command !== 'decisions' && command !== 'pause' && command !== 'resume' && command !== 'purge' && command !== 'configure' && command !== 'correct' && command !== 'backfill' && command !== 'index' && command !== 'sessions') {
-    throw new Error('Expected hooks, status, sessions, history [all], decisions, pause, resume, configure <json>, correct <record-id>, backfill <transcript-directory> [codex], index [rebuild], or purge <archive-id>')
+    throw new Error('Expected hooks, status, sessions, history [all], decisions, pause, resume, configure <json>, correct <record-id>, backfill <transcript-directory>... [codex], index [rebuild], or purge <archive-id>')
   }
   const archive = openArchive(dataDirectory, resolveProject(process.cwd(), dataDirectory))
   try {
@@ -96,7 +96,9 @@ if (process.argv[2] === 'runtime') {
     if (command === 'index') {
       console.log(JSON.stringify(archive.index(confirmation === 'rebuild'), null, 2))
     } else if (command === 'backfill') {
-      console.log(JSON.stringify(archive.backfill(confirmation, process.argv[5] === 'codex' ? 'codex' : 'claude'), null, 2))
+      // `backfill <directory>... [codex]`: Codex keeps its sessions in two folders, and an agent's file can sit in the other one.
+      const named = process.argv.slice(4)
+      console.log(JSON.stringify(archive.backfill(named.filter(name => name !== 'codex'), named.includes('codex') ? 'codex' : 'claude'), null, 2))
     } else if (command === 'correct') {
       const target = recordReference.safeParse(confirmation)
       const correction = z.object({ text: z.string().trim().min(1).max(2048), rationale: noteMetadata.shape.rationale, evidenceIds: noteMetadata.shape.evidenceIds })
