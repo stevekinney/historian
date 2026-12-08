@@ -8,7 +8,7 @@ Historian preserves the complete host transcript of every session it records: th
 
 Historian also stores selected lifecycle events with bounded, redacted excerpts, tool names and outcomes, project paths, and session and worktree identifiers, along with notes, process reviews, and images saved through Historian. Redaction and excluded paths apply to those excerpts and to what leaves the archive. They do not alter the preserved transcript. Review an export before sharing it, and treat the archive directory itself as sensitive.
 
-Historian preserves sessions only in projects where it is installed and enabled. It does not read other projects' transcripts. `manage backfill` imports a transcript folder only when you name it.
+Historian preserves sessions only in projects where it is installed and enabled. It does not copy other projects' transcripts. `manage backfill` imports a transcript folder only when you name it. Codex keeps every project's sessions in the same folders, so a Codex backfill opens each session file there to read the directory it ran in from its first line, expanding a compressed file in memory to do so, and copies only the sessions that ran in this project. A compressed session it keeps is expanded into a private temporary folder, which is removed when the backfill ends.
 
 The archive is a SQLite database on the user's machine. Linked Git worktrees share an archive. Independent clones use separate archives. The default location is `~/.local/share/historian/projects/`. Set `HISTORIAN_DATA_DIRECTORY` to choose another location.
 
